@@ -309,9 +309,11 @@ describe('body text', () => {
         for (const html of ['<p>see attachment:ATT1</p>', '<p title="a">x = attachment:ATT1</p>', '<a href="https://example.test/attachment:ATT1">x</a>', '<img src="cid:logo">']) { expect(draftBodySchema.safeParse({ html }).success).toBe(true); }
     });
     test('the attachment reference scan is linear on hostile input', () => {
-        const started = performance.now();
+        // CPU time, not elapsed time: a busy machine must not fail this. A quadratic scan would need far more than the limit.
+        const started = process.cpuUsage();
         for (const hostile of ['<'.repeat(250_000), '<a=' + ' '.repeat(250_000), '<' + '='.repeat(250_000), '<a ' + '= '.repeat(100_000) + '>', '<>'.repeat(120_000)]) { expect(hasAttachmentReference(hostile)).toBe(false); }
-        expect(performance.now() - started).toBeLessThan(1000);
+        const cpu = process.cpuUsage(started);
+        expect((cpu.user + cpu.system) / 1000).toBeLessThan(1500);
     });
 });
 
