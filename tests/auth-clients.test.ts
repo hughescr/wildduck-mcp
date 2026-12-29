@@ -1,5 +1,4 @@
 import { expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import { ClientRegistry, matchesRedirectUri, type ClientAuthMethod } from '../src/auth/clients';
 import { AuthCrypto } from '../src/auth/crypto';
 const crypto = new AuthCrypto({ activeKeyId: 'v1', keys: { v1: Buffer.alloc(32, 1) } });
@@ -90,14 +89,102 @@ test('global deadline bounds stalled DNS/headers and streamed body, aborts trans
     await expect(new ClientRegistry({ crypto, timeoutMs: 5, fetchMetadata: async () => new Response(stream, { headers: { 'content-type': 'application/json' } }) }).resolve(id)).rejects.toThrow('temporarily_unavailable');
 });
 
-test('maintained transport source pins validated DNS answers and preserves TLS identity without redirects', () => {
-    // Audit the installed transport rather than sending actual requests to private addresses.
-    const source = readFileSync(new URL('../node_modules/@better-auth/cimd/dist/node.mjs', import.meta.url), 'utf8');
-    expect(source.match(/await lookup\(/gu)?.length).toBe(1);
-    expect(source).toContain('for (const result of addresses) if (!isPublicRoutableHost(result.address)) throw');
-    expect(source).toContain('callback(null, [pinnedAddress])'); expect(source).toContain('callback(null, pinnedAddress.address, pinnedAddress.family)');
-    expect(source).toContain('agent: false'); expect(source).toContain('headers.host = url.host'); expect(source).toContain('servername:');
-    expect(source).not.toContain('rejectUnauthorized: false'); expect(source).not.toContain('fetch(');
+interface Address { address: string; family: 4 | 6 }
+interface TransportCase { url: string; answers: Address[]; headers?: Record<string, string>; reply?: { status: number; headers: Record<string, string> } }
+/** What the maintained transport did: its DNS queries, its HTTPS requests (with the answers of their
+ * lookup option in both forms Node asks for), and the response status or the error it ended with. */
+interface TransportRun {
+    lookups: { hostname: string; all: boolean }[];
+    /** optionNames also lists the options that hold functions, which do not survive JSON. */
+    requests: { url: string; options: Record<string, unknown>; optionNames: string[]; all: Address[]; single: [string, number] }[];
+    status?: number; location?: string | null; error?: string;
+}
+/** Runs the installed transport on each case with node:dns/promises, node:https and fetch replaced,
+ * so nothing reaches a network. In a child process, because replaced built-ins are process-wide.
+ * A second DNS query for a name gets a private address, as a rebinding attacker would answer. */
+function runTransport(cases: readonly TransportCase[]): TransportRun[] {
+    const script = `
+        import dns from 'node:dns/promises';
+        import https from 'node:https';
+        import { EventEmitter } from 'node:events';
+        import { syncBuiltinESMExports } from 'node:module';
+        import { Readable } from 'node:stream';
+        let current; let run;
+        dns.lookup = async (hostname, options) => {
+            run.lookups.push({ hostname, all: options?.all === true });
+            return run.lookups.length === 1 ? current.answers : [{ address: '10.6.6.6', family: 4 }];
+        };
+        const ask = (lookup, hostname, options) => new Promise((resolve, reject) => { lookup(hostname, options, (error, ...answer) => { if (error) { reject(error); } else { resolve(answer); } }); });
+        https.request = (url, options, respond) => {
+            const request = new EventEmitter();
+            request.end = async () => {
+                const { hostname } = new URL(url);
+                const [all] = await ask(options.lookup, hostname, { all: true });
+                const single = await ask(options.lookup, hostname, {});
+                run.requests.push({ url: String(url), options: { ...options, signal: undefined, lookup: undefined }, optionNames: Object.keys(options), all, single });
+                const reply = current.reply ?? { status: 200, headers: { 'content-type': 'application/json' } };
+                respond(Object.assign(Readable.from([Buffer.from('{}')]), { statusCode: reply.status, statusMessage: '', headers: reply.headers }));
+            };
+            return request;
+        };
+        globalThis.fetch = () => { throw new Error('unexpected fetch'); };
+        syncBuiltinESMExports();
+        const { fetchClientMetadataResource } = await import(${JSON.stringify(import.meta.resolve('@better-auth/cimd/node'))});
+        const runs = [];
+        for (current of ${JSON.stringify(cases)}) {
+            run = { lookups: [], requests: [] }; runs.push(run);
+            try {
+                const response = await fetchClientMetadataResource(current.url, { headers: current.headers ?? {} });
+                run.status = response.status; run.location = response.headers.get('location');
+            } catch (error) { run.error = error.message; }
+        }
+        console.log(JSON.stringify(runs));
+    `;
+    const child = Bun.spawnSync([process.execPath, '-e', script]);
+    expect({ exitCode: child.exitCode, stderr: child.stderr.toString() }).toEqual({ exitCode: 0, stderr: '' });
+    const runs = JSON.parse(child.stdout.toString()) as TransportRun[];
+    expect(runs).toHaveLength(cases.length);
+    return runs;
+}
+const PUBLIC_ANSWERS: Address[] = [{ address: '93.184.216.34', family: 4 }, { address: '2606:4700:4700::1111', family: 6 }];
+const PRIVATE_ANSWERS: Address[] = [
+    ...['0.0.0.0', '10.0.0.1', '100.64.0.1', '127.0.0.1', '169.254.169.254', '172.16.0.1', '192.168.1.1', '224.0.0.1'].map(address => ({ address, family: 4 as const })),
+    ...['::', '::1', '::ffff:127.0.0.1', '64:ff9b::a00:1', 'fc00::1', 'fe80::1'].map(address => ({ address, family: 6 as const })),
+];
+
+test('maintained transport resolves once, connects only to the validated answers and keeps the original host as Host and TLS identity', () => {
+    const [run, withPort] = runTransport([
+        { url: 'https://client.example/client.json', answers: PUBLIC_ANSWERS, headers: { host: 'evil.example' } },
+        { url: 'https://client.example:8443/client.json', answers: PUBLIC_ANSWERS },
+    ]);
+    expect(run?.status).toBe(200);
+    expect(run?.lookups).toEqual([{ hostname: 'client.example', all: true }]);
+    expect(run?.requests).toHaveLength(1);
+    const request = run?.requests[0]; if (!request) { throw new Error('Missing request'); }
+    // The connection's own name lookup is answered with the validated addresses, never by DNS again.
+    expect(request.all).toEqual(PUBLIC_ANSWERS); expect(request.single).toEqual(['93.184.216.34', 4]);
+    expect(request.url).toBe('https://client.example/client.json');
+    expect(request.options).toMatchObject({ agent: false, method: 'GET', servername: 'client.example', headers: { host: 'client.example' } });
+    // Nothing turns off or replaces Node's certificate check, or connects anywhere else.
+    for (const option of ['rejectUnauthorized', 'checkServerIdentity', 'ca', 'secureContext', 'createConnection', 'socketPath', 'host', 'hostname', 'port']) { expect(request.optionNames).not.toContain(option); }
+    expect(withPort?.requests[0]?.options).toMatchObject({ servername: 'client.example', headers: { host: 'client.example:8443' } });
+});
+
+test('maintained transport refuses a host when any DNS answer is not public, and never sends the request', () => {
+    const answers = [[], ...PRIVATE_ANSWERS.flatMap(address => [[address], [address, ...PUBLIC_ANSWERS], [...PUBLIC_ANSWERS, address]])];
+    const runs = runTransport(answers.map(list => ({ url: 'https://client.example/client.json', answers: list })));
+    for (const [index, run] of runs.entries()) {
+        expect({ answers: answers[index], ...run }).toEqual({ answers: answers[index], lookups: [{ hostname: 'client.example', all: true }], requests: [], error: index === 0 ? 'metadata hostname returned no DNS addresses' : 'metadata hostname must resolve only to public-routable addresses' });
+    }
+});
+
+test('maintained transport returns a redirect to its caller without following it', () => {
+    const statuses = [301, 302, 303, 307, 308]; const location = 'https://other.example/client.json';
+    const runs = runTransport(statuses.map(status => ({ url: 'https://client.example/client.json', answers: PUBLIC_ANSWERS, reply: { status, headers: { location } } })));
+    for (const [index, run] of runs.entries()) {
+        expect(run).toMatchObject({ status: statuses[index], location });
+        expect(run.lookups).toHaveLength(1); expect(run.requests).toHaveLength(1);
+    }
 });
 
 test('CIMD SEP-3149 capabilities explicitly negotiate none; legacy preference alone never downgrades', async () => {

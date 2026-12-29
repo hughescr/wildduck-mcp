@@ -521,8 +521,19 @@ describe('authored Subject fields', () => {
         for (const subject of ['a\r\nBcc: x@example.test', 'nul\0', 'z'.repeat(2049), 'é'.repeat(1025), ' padded', 'padded ', 'Price =?UTF-8?B?SGk=?= ok']) {
             await expect(createMime({ ...fresh, subject })).rejects.toMatchObject({ code: 'invalid_mime_patch' });
         }
-        // A word too long for one header line fails the header gate.
-        await expect(createMime({ ...fresh, subject: 'y'.repeat(2048) })).rejects.toBeInstanceOf(MimeError);
+    });
+    test('a word too long for one header line, which the schema refuses, is encoded within the line limit and reads back exactly', async () => {
+        const subject = 'y'.repeat(2048);
+        expect(draftContentSchema.safeParse({ subject, body: { text: 'x' } }).success).toBe(false);
+        const created = await createMime({ ...fresh, subject });
+        const header = fieldOf(created.raw, 'Subject');
+        if (header === undefined) { throw new Error('no Subject'); }
+        // RFC 5322: at most 998 octets per line, without the CRLF.
+        const lines = created.raw.subarray(0, created.raw.indexOf('\r\n\r\n')).toString('latin1').split('\r\n');
+        expect(Math.max(...lines.map(line => line.length))).toBeLessThanOrEqual(998);
+        expect(subjectReadings(header)).toEqual([subject, subject]);
+        // The source gate, which has its own line limit, accepts the same bytes in a patch.
+        expect(fieldOf((await preparePatch(await inspectSource(rich()), { subject })).raw, 'Subject')?.equals(header)).toBe(true);
     });
 });
 

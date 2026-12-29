@@ -44,8 +44,8 @@ const authoredText = (maximum: number) => boundedText(maximum).refine(noC0Contro
  * and mail clients trim these fields and unfold a folded header with one space per fold, so this
  * is the value every reader shows. Applied by the schema, so it is what is authored and digested. */
 export const normalizeHeaderText = (value: string) => value.trim().replace(/\s+/gu, ' ');
-/** The library writes a plain ASCII Subject unencoded and never breaks a word, so a word must fit
- * one header line (998 characters, measured: "Subject:" CRLF " " word). */
+/** Keeps every plain ASCII subject word within one unencoded header line (998 characters). The
+ * library would encode a longer word instead; the limit stays as a bound on what callers author. */
 export const MAX_SUBJECT_WORD = 900;
 const LONG_SUBJECT_WORD = new RegExp(`[!-~]{${MAX_SUBJECT_WORD + 1}}`, 'u');
 const subjectText = (maximum: number) => authoredText(maximum).refine(value => !LONG_SUBJECT_WORD.test(value), `Subject words longer than ${MAX_SUBJECT_WORD} characters are not supported.`).transform(normalizeHeaderText);
