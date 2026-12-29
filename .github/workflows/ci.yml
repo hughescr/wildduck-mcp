@@ -55,7 +55,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The store's lifecycle test against DynamoDB Local (a local emulator). It needs the emulator, so it is not part of `bun run validate`.
+  # The auth and mail store tests against DynamoDB Local (a local emulator). They need the emulator, so they are not part of `bun run validate`.
   dynamodb-local:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -81,9 +81,10 @@ jobs:
           done
           echo 'DynamoDB Local did not answer on 127.0.0.1:18765' >&2
           exit 1
-      - name: Run the DynamoDB Local mail store test
-        run: bun test tests/mail-dynamo.test.ts
+      - name: Run the DynamoDB Local tests of the auth and mail stores
+        run: bun test tests/auth-dynamo.test.ts tests/mail-dynamo.test.ts
         env:
+          DYNAMO_LOCAL_AUTH_TEST: '1'
           DYNAMO_LOCAL_MAIL_TEST: '1'
 
   deployment-status:
