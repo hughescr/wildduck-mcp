@@ -331,7 +331,8 @@ export async function main(argv: readonly string[], rt: Runtime): Promise<number
 async function awsCli(args: readonly string[], timeoutMs: number): Promise<AwsResult> {
     try {
         const child = Bun.spawn(['aws', ...args, '--region', REGION, '--output', 'json'], {
-            stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, AWS_PAGER: '' }, timeout: timeoutMs, killSignal: 'SIGKILL',
+            // The legacy error format holds the code in parentheses, "(PreconditionFailed)", which is how this script recognises errors.
+            stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, AWS_PAGER: '', AWS_CLI_ERROR_FORMAT: 'legacy' }, timeout: timeoutMs, killSignal: 'SIGKILL',
         });
         const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
         return { code, stdout, stderr, timedOut: child.signalCode !== null };

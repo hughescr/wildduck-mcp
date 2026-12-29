@@ -140,6 +140,11 @@ describe('a deployment', () => {
         expect(run.code).toBe(0);
         expect(run.argument('get-object', '--key')).toBe(artifactKey(ZIP_SHA));
         expect(run.operations.indexOf('get-object')).toBeLessThan(run.operations.indexOf('execute-change-set'));
+        // The usual reason: an earlier deploy of the same zip was rolled back.
+        const rolledBack = stack({ StackStatus: 'UPDATE_ROLLBACK_COMPLETE' });
+        const retry = await deploy(files(), { ...script, 'cloudformation describe-stacks': [rolledBack, rolledBack, stack()] });
+        expect({ code: retry.code, err: retry.err }).toEqual({ code: 0, err: '' });
+        expect(retry.operations).toContain('execute-change-set');
         const damaged = await deploy(files(), script, ENV, 'other bytes');
         expect(damaged.code).toBe(1);
         expect(damaged.err).toContain('does not have the sha256 in its name');
@@ -454,19 +459,19 @@ describe('a rollback to a stored artifact', () => {
     });
 });
 
-test('the command runs without installed packages and passes region, output format and an empty pager to aws', () => {
+test('the command runs without installed packages and passes region, output formats and an empty pager to aws', () => {
     const copy = join(scratch, 'checkout');
     mkdirSync(join(copy, 'bin'), { recursive: true });
     for (const directory of ['scripts', 'infra']) { cpSync(join(root, directory), join(copy, directory), { recursive: true }); }
     const aws = join(copy, 'bin', 'aws');
-    writeFileSync(aws, '#!/bin/sh\necho "$* pager=[$AWS_PAGER]" >> "$AWS_LOG"\necho \'{"Account":"999999999999"}\'\n');
+    writeFileSync(aws, '#!/bin/sh\necho "$* pager=[$AWS_PAGER] errors=[$AWS_CLI_ERROR_FORMAT]" >> "$AWS_LOG"\necho \'{"Account":"999999999999"}\'\n');
     chmodSync(aws, 0o755);
     const log = join(copy, 'aws.log');
-    const run = (path: string) => Bun.spawnSync([process.execPath, '--no-install', 'scripts/cfn-deploy.ts', ...files()], { cwd: copy, env: { PATH: path, TMPDIR: scratch, AWS_LOG: log, AWS_PAGER: 'less' } });
+    const run = (path: string) => Bun.spawnSync([process.execPath, '--no-install', 'scripts/cfn-deploy.ts', ...files()], { cwd: copy, env: { PATH: path, TMPDIR: scratch, AWS_LOG: log, AWS_PAGER: 'less', AWS_CLI_ERROR_FORMAT: 'json' } });
     const wrongAccount = run(`${join(copy, 'bin')}:/usr/bin:/bin`);
     expect(wrongAccount.stderr.toString()).toBe(`cfn-deploy: the AWS credentials are for account 999999999999, not ${ACCOUNT}\n`);
     expect(wrongAccount.exitCode).toBe(1);
-    expect(readFileSync(log, 'utf8')).toBe('sts get-caller-identity --region us-west-2 --output json pager=[]\n');
+    expect(readFileSync(log, 'utf8')).toBe('sts get-caller-identity --region us-west-2 --output json pager=[] errors=[legacy]\n');
     const noCli = run(join(copy, 'empty'));
     expect(noCli.stderr.toString()).toContain('cannot run aws');
     expect(noCli.exitCode).toBe(1);
