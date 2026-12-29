@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { challenge } from '../src/auth/http';
 
 interface Infrastructure {
     provider: { runtime: string; memorySize: number; iam: { role: string } };
@@ -134,7 +135,10 @@ test('edge policies restore real challenge headers without overriding origin sec
     expect(cloudFront.DefaultCacheBehavior.ResponseHeadersPolicyId).toEqual({ Ref: 'BearerResponseHeaders' });
     for (const behavior of cloudFront.CacheBehaviors) { expect(behavior.ResponseHeadersPolicyId).toEqual({ Ref: 'BasicResponseHeaders' }); }
     const header = (name: string) => bootstrapCf.Resources[name]?.Properties.ResponseHeadersPolicyConfig as { CustomHeadersConfig: { Items: unknown[] }; SecurityHeadersConfig?: unknown; CorsConfig?: unknown };
-    expect(header('BearerResponseHeaders').CustomHeadersConfig.Items).toEqual([{ Header: 'WWW-Authenticate', Value: { 'Fn::Sub': 'Bearer resource_metadata="https://${PublicDomainName}/.well-known/oauth-protected-resource/mcp"' }, Override: false }]);
+    const bearer = 'Bearer resource_metadata="https://${PublicDomainName}/.well-known/oauth-protected-resource/mcp", scope="profile mail:read mail:modify mail:draft mail:send"';
+    expect(header('BearerResponseHeaders').CustomHeadersConfig.Items).toEqual([{ Header: 'WWW-Authenticate', Value: { 'Fn::Sub': bearer }, Override: false }]);
+    // The fixed edge header replaces the application's own one for every client, so the two must say the same.
+    expect(challenge('https://${PublicDomainName}')).toBe(bearer);
     expect(header('BasicResponseHeaders').CustomHeadersConfig.Items).toEqual([{ Header: 'WWW-Authenticate', Value: 'Basic realm="oauth"', Override: false }]);
     for (const name of ['BearerResponseHeaders', 'BasicResponseHeaders']) { expect(header(name).SecurityHeadersConfig).toBeUndefined(); expect(header(name).CorsConfig).toBeUndefined(); }
     expect(Object.values(bootstrapCf.Resources).filter(resource => resource.Type === 'AWS::CloudFront::ResponseHeadersPolicy')).toHaveLength(2);

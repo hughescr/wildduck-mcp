@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { secureHeaders } from 'hono/secure-headers';
 import { version } from '../package.json';
-import { handleMcp } from './mcp';
+import { handleMcp, MAX_MCP_BODY_BYTES, methodNotAllowed } from './mcp';
 import type { BoundMailService, MailContext } from './mail/contracts';
 import { loadConfig, type Config } from './config';
 import { createRuntimeProvider, type RuntimeProvider } from './auth/runtime';
@@ -17,9 +17,9 @@ export function createApp(options: AppOptions = {}) {
     const app = new Hono();
     app.use('*', secureHeaders({ referrerPolicy: false }));
     app.use('*', async (context, next) => { context.header('Cache-Control', 'no-store'); context.header('Referrer-Policy', 'no-referrer'); await next(); });
-    app.use('/mcp', bodyLimit({ maxSize: 5 * 1024 * 1024, onError: context => context.json({ error: 'payload_too_large' }, 413) }));
+    app.use('/mcp', bodyLimit({ maxSize: MAX_MCP_BODY_BYTES, onError: context => context.json({ error: 'payload_too_large' }, 413) }));
     app.use('*', async (context, next) => {
-        if (context.req.method === 'OPTIONS') { context.header('Access-Control-Allow-Origin', '*'); context.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, MCP-Protocol-Version'); context.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS'); return context.body(null, 204); }
+        if (context.req.method === 'OPTIONS') { context.header('Access-Control-Allow-Origin', '*'); context.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name'); context.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS'); return context.body(null, 204); }
         if (['/register', '/token', '/revoke', '/mcp'].includes(context.req.path) || context.req.path.startsWith('/.well-known/')) { context.header('Access-Control-Allow-Origin', '*'); context.header('Access-Control-Expose-Headers', 'WWW-Authenticate'); }
         await next();
     });
@@ -54,8 +54,14 @@ export function createApp(options: AppOptions = {}) {
     app.all('/mcp', async context => {
         if (!config.publicBaseUrl) { return context.json({ error: 'service_not_ready' }, 503); }
         const header = context.req.header('authorization');
-        const unauthorized = () => { const value = challenge(config.publicBaseUrl ?? ''); context.header('WWW-Authenticate', value); return context.json({ error: 'invalid_token', _meta: { 'mcp/www_authenticate': [value] } }, 401); };
+        // Hono adds the headers that the layers above set (CORS, no-store) only to responses made through the context.
+        // The SDK's event stream brings its own Cache-Control, which would win over no-store.
+        const withHeaders = (response: Response) => { response.headers.set('Cache-Control', 'no-store'); return context.newResponse(response.body, response); };
+        // RFC 6750: the challenge names an error only when the request carried a token.
+        const unauthorized = () => { const value = challenge(config.publicBaseUrl ?? '', header && /^Bearer +[^ ]/i.test(header) ? { error: 'invalid_token' } : {}); context.header('WWW-Authenticate', value); return context.json({ error: 'invalid_token', _meta: { 'mcp/www_authenticate': [value] } }, 401); };
         if (!header || !/^Bearer [A-Za-z0-9._~-]+$/i.test(header)) { return unauthorized(); }
+        // After the 401 that clients use for discovery, before any read: a method that is never served needs no verified token.
+        if (context.req.method !== 'POST') { return withHeaders(methodNotAllowed()); }
         const auth = await runtime(); if (!auth) { return context.json({ error: 'service_not_ready' }, 503); }
         try {
             const token = header.slice(7); const identity = await auth.engine.verifyAccess(token);
@@ -88,7 +94,7 @@ export function createApp(options: AppOptions = {}) {
                 delete_draft: input => auth.mail.delete_draft(mailContext, input),
                 send_draft: input => auth.mail.send_draft(mailContext, input),
             };
-            return handleMcp(context.req.raw, { token, clientId: grant.clientId, scopes: identity.scopes, resource: new URL(auth.engine.resource) }, mail);
+            return withHeaders(await handleMcp(context.req.raw, { token, clientId: grant.clientId, scopes: identity.scopes, resource: new URL(auth.engine.resource) }, mail));
 
         } catch (error) { if (error instanceof OAuthError && error.error !== 'temporarily_unavailable') { return unauthorized(); } throw error; }
     });

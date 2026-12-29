@@ -87,7 +87,7 @@ test('Lambda adapter carries browser cookies, redirects, metadata and token erro
 });
 test('upstream expiration makes refresh actionable without accepting static headers', async () => {
     const env = setup(); const { tokens } = await connect(env); env.setState('expired');
-    expect((await env.app.request('/mcp', { headers: { authorization: `Bearer ${tokens.access_token}` } })).status).toBe(401);
+    expect((await env.app.request('/mcp', { method: 'POST', headers: { authorization: `Bearer ${tokens.access_token}` } })).status).toBe(401);
     const refresh = new URLSearchParams({ grant_type: 'refresh_token', client_id: env.params.get('client_id') ?? '', resource: `${issuer}/mcp`, refresh_token: tokens.refresh_token });
     const expired = await post(env.app, '/token', refresh); expect(expired.status).toBe(400); expect((await expired.json()).error_description).toContain('Reconnect');
     expect((await env.app.request('/mcp', { headers: { 'x-access-token': credentials.accessToken } })).status).toBe(401);
@@ -119,7 +119,7 @@ test('PKCE failure preserves code for the correct verifier and HTTP revocation i
     const fields = new URLSearchParams({ grant_type: 'authorization_code', client_id: env.params.get('client_id') ?? '', redirect_uri: env.params.get('redirect_uri') ?? '', resource: `${issuer}/mcp`, code, code_verifier: 'w'.repeat(43) });
     expect((await post(env.app, '/token', fields)).status).toBe(400); fields.set('code_verifier', env.verifier); const response = await post(env.app, '/token', fields); expect(response.status).toBe(200); const tokens = await response.json();
     expect((await post(env.app, '/revoke', new URLSearchParams({ client_id: env.params.get('client_id') ?? '', token: tokens.refresh_token }))).status).toBe(200);
-    expect((await env.app.request('/mcp', { headers: { authorization: `Bearer ${tokens.access_token}` } })).status).toBe(401);
+    expect((await env.app.request('/mcp', { method: 'POST', headers: { authorization: `Bearer ${tokens.access_token}` } })).status).toBe(401);
 });
 test('matching Basic body client_id completes a confidential authorization-code exchange', async () => {
     const env = setup(false, 'client_secret_basic'); const { tokens } = await connect(env); expect(tokens.refresh_token).toBeString();

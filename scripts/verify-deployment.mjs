@@ -20,13 +20,16 @@ assert.deepEqual(await health.json(), { service: 'wildduck-mcp', version, status
 const ready = await request('/readyz');
 assert.equal(ready.status, 200);
 assert.deepEqual(await ready.json(), { ready: true });
-const challenge = `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource/mcp"`;
-for (const authorization of [undefined, 'Bearer fabricated']) {
+const metadataUrl = `resource_metadata="${issuer}/.well-known/oauth-protected-resource/mcp"`;
+const scope = 'scope="profile mail:read mail:modify mail:draft mail:send"';
+// The header is CloudFront's fixed copy, so it never names an error; the body is the application's own and does when a token was sent.
+const challenge = `Bearer ${metadataUrl}, ${scope}`;
+for (const [authorization, bodyChallenge] of [[undefined, challenge], ['Bearer fabricated', `Bearer ${metadataUrl}, error="invalid_token", ${scope}`]]) {
     const mcp = await request('/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(authorization ? { authorization } : {}) }, body: '{}' });
     assert.equal(mcp.status, 401);
-    assert.equal(mcp.headers.get('www-authenticate'), challenge, 'The public endpoint must preserve the real standard OAuth challenge header');
+    assert.equal(mcp.headers.get('www-authenticate'), challenge, 'The public endpoint must send the standard OAuth challenge header with the scopes; if it lacks them, update the bootstrap stack');
     assert.ok(mcp.headers.get('access-control-expose-headers')?.toLowerCase().split(',').map(value => value.trim()).includes('www-authenticate'));
-    assert.deepEqual((await mcp.json())._meta['mcp/www_authenticate'], [challenge]);
+    assert.deepEqual((await mcp.json())._meta['mcp/www_authenticate'], [bodyChallenge]);
 }
 const invalidClient = await request('/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=authorization_code' });
 assert.equal(invalidClient.status, 401);
