@@ -35,8 +35,7 @@
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",
-    "oxlint": "^1.99.0",
-    "serverless": "^4.50.0"
+    "oxlint": "^1.99.0"
   },
   "scripts": {
     "dev": "bun --hot src/dev.ts",
@@ -46,13 +45,14 @@
     "build": "bun scripts/build.ts",
     "smoke": "node scripts/smoke.mjs",
     "validate": "bun check --no-script && bun run lint && bun test && bun run build && bun run smoke",
-    "package": "serverless package --stage prod",
-    "deploy": "bash scripts/deploy.sh",
+    "package": "bun scripts/cfn-template.ts --allow-placeholders --out dist/template.json",
+    "deploy:plan": "bun scripts/cfn-deploy.ts --plan",
+    "deploy": "bun scripts/cfn-deploy.ts",
+    "takeover:check": "bun scripts/cfn-equivalence.ts",
+    "takeover:plan": "bun scripts/cfn-deploy.ts --plan --takeover",
+    "takeover": "bun scripts/cfn-deploy.ts --takeover",
     "postversion": "bash scripts/postversion.sh",
     "gitflow:init": "bash scripts/init-gitflow.sh",
     "test:release": "bash scripts/test-release.sh"
-  },
-  "trustedDependencies": [
-    "serverless"
-  ]
+  }
 }

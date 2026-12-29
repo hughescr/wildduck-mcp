@@ -1,24 +1,17 @@
 import { expect, test } from 'bun:test';
 import { challenge } from '../src/auth/http';
 
-interface Infrastructure {
-    provider: { runtime: string; memorySize: number; iam: { role: string } };
-    resources: { Resources: Record<string, { Type: string; DeletionPolicy?: string; UpdateReplacePolicy?: string; Properties: Record<string, unknown> }> };
-    functions: { api: { handler: string; url: boolean } };
-    package: { artifact: string };
-}
-
-const configuration = Bun.YAML.parse(await Bun.file('serverless.yml').text()) as Infrastructure;
+const application = Bun.YAML.parse(await Bun.file('infra/app.yml').text()) as { Resources: Record<string, Resource> };
+const lambda = application.Resources.ApiLambdaFunction?.Properties as { Runtime: string; MemorySize: number; Timeout: number; Environment: { Variables: Record<string, unknown> } };
 
 test('deployment keeps the agreed tiny footprint without hidden indexes or scaling resources', () => {
-    expect(configuration.provider.runtime).toBe('nodejs26.x');
-    expect(configuration.provider.memorySize).toBe(1024);
-    expect(configuration.functions.api.url).toBe(true);
-    expect(configuration.package.artifact).toBe('dist/function.zip');
-    const resources = Object.values(configuration.resources.Resources);
-    expect(resources.filter((resource) => resource.Type === 'AWS::DynamoDB::Table')).toHaveLength(1);
-    expect(resources.some((resource) => resource.Type.startsWith('AWS::ApplicationAutoScaling::'))).toBe(false);
-    const table = configuration.resources.Resources['CredentialTable'];
+    expect(lambda.Runtime).toBe('nodejs26.x');
+    expect(lambda.MemorySize).toBe(1024);
+    // The complete list: no index, scaling, alias or published version resource beside these.
+    expect(Object.values(application.Resources).map(resource => resource.Type).sort()).toEqual([
+        'AWS::DynamoDB::Table', 'AWS::Lambda::Function', 'AWS::Lambda::Permission', 'AWS::Lambda::Permission', 'AWS::Lambda::Url', 'AWS::Logs::LogGroup',
+    ]);
+    const table = application.Resources['CredentialTable'];
     expect(table?.Properties['ProvisionedThroughput']).toEqual({ ReadCapacityUnits: 1, WriteCapacityUnits: 1 });
     expect(table?.Properties['BillingMode']).toBe('PROVISIONED');
     // Free expiry: auth records, upload records, and mail operation records and guards (90 days after their last write) all rely on this attribute name.
@@ -111,8 +104,7 @@ test('CloudFront uses the approved shared certificate and DNS pattern with an in
         expect(dns?.Properties.Name).toEqual({ Ref: 'PublicDomainName' }); expect(dns?.Properties.HostedZoneId).toEqual({ Ref: 'HostedZoneId' });
         expect(dns?.Properties.AliasTarget).toEqual({ DNSName: { 'Fn::GetAtt': ['PublicDistribution', 'DomainName'] }, HostedZoneId: 'Z2FDTNDATAQYW2' });
     }
-    const source = Bun.YAML.parse(await Bun.file('serverless.yml').text()) as { provider: { environment: Record<string, unknown> } };
-    expect(source.provider.environment.PUBLIC_BASE_URL).toEqual({ 'Fn::ImportValue': 'wildduck-mcp-prod-public-origin' });
+    expect(lambda.Environment.Variables.PUBLIC_BASE_URL).toEqual({ 'Fn::ImportValue': 'wildduck-mcp-prod-public-origin' });
     expect(bootstrapCf.Outputs.PublicBaseUrl).toEqual({ Value: { 'Fn::Sub': 'https://${PublicDomainName}' }, Export: { Name: 'wildduck-mcp-prod-public-origin' } });
     expect(JSON.stringify(bootstrapCf)).not.toContain('Fn::ImportValue":"ApiLambdaFunction');
 });
@@ -172,8 +164,7 @@ test('runtime may HEAD the dedicated cache bucket, stage its downloads prefix an
     // BatchGetItem reads every staged upload an operation names in one call; LeadingKeys is evaluated against every key of the batch.
     const table = execution.flatMap(policy => policy.PolicyDocument.Statement).filter(statement => JSON.stringify(statement.Action).includes('dynamodb:'));
     expect(table).toEqual([{ Effect: 'Allow', Action: ['dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem', 'dynamodb:ConditionCheckItem'], Resource: { 'Fn::Sub': 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/wildduck-mcp-prod-state' }, Condition: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['wildduck-mcp#*'] } } }]);
-    const serverless = Bun.YAML.parse(await Bun.file('serverless.yml').text()) as { provider: { timeout: number; environment: Record<string, unknown> } };
-    expect(serverless.provider.timeout).toBe(60);
-    expect(serverless.provider.environment.DOWNLOAD_BUCKET_NAME).toEqual({ 'Fn::ImportValue': 'wildduck-mcp-prod-download-bucket' });
+    expect(lambda.Timeout).toBe(60);
+    expect(lambda.Environment.Variables.DOWNLOAD_BUCKET_NAME).toEqual({ 'Fn::ImportValue': 'wildduck-mcp-prod-download-bucket' });
     expect(bootstrapCf.Outputs.DownloadBucketName).toEqual({ Value: { Ref: 'DownloadBucket' }, Export: { Name: 'wildduck-mcp-prod-download-bucket' } });
 });

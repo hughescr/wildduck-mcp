@@ -860,7 +860,7 @@ test('the payload digest of a request with only base64 attachments is the one ea
 });
 
 test('a hold ends only well after the Lambda timeout, and an uncertain send waits longer still', () => {
-    const timeouts = [...readFileSync(new URL('../serverless.yml', import.meta.url), 'utf8').matchAll(/^\s*timeout:\s*(\d+)\s*$/gmu)].map(match => Number(match[1]));
+    const timeouts = [...readFileSync(new URL('../infra/app.yml', import.meta.url), 'utf8').matchAll(/^\s*Timeout:\s*(\d+)\s*$/gmu)].map(match => Number(match[1]));
     expect(timeouts).toEqual([60]);
     expect(HOLD_AGED_MS).toBeGreaterThanOrEqual(2 * Math.max(...timeouts) * 1000); expect(SEND_CHECK_AGED_MS).toBeGreaterThan(HOLD_AGED_MS);
 });
