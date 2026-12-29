@@ -44,9 +44,6 @@ function onlyReevaluatesArn(change: JsonObject, property: string): boolean {
 /** Why this change is not allowed, or undefined when it is one of the few that are. */
 function refusalOf(change: JsonObject, functionStays: boolean): string | undefined {
     const { Action: action, LogicalResourceId: id, ResourceType: type } = change;
-    if (type === 'AWS::Lambda::Version') {
-        return action === 'Remove' && change.PolicyAction === 'Retain' ? undefined : 'a published version may only leave the stack, with policy action Retain';
-    }
     if (type === 'AWS::Lambda::Function' && id === FUNCTION_ID) {
         return modifiesFunctionInPlace(change) ? undefined : 'the function may only be modified in place, without a change to its name';
     }
@@ -62,11 +59,10 @@ function refusalOf(change: JsonObject, functionStays: boolean): string | undefin
 
 /**
  * Judges the complete list of changes, one verdict each. Allowed: modifying the function or its
- * log group in place, CloudFormation's re-evaluation of the function's ARN in ARN_DEPENDENTS,
- * and removing a published version that is retained. Everything else is refused, whatever it is;
- * with `noResourceChanges` every change is.
+ * log group in place, and CloudFormation's re-evaluation of the function's ARN in ARN_DEPENDENTS.
+ * Everything else is refused, whatever it is, and so is the removal of any resource.
  */
-export function gate(changes: readonly unknown[], noResourceChanges: boolean): Verdict[] {
+export function gate(changes: readonly unknown[]): Verdict[] {
     const functionChanges = changes.map(recordOf).filter(change => change?.LogicalResourceId === FUNCTION_ID);
     const functionStays = functionChanges.length === 1 && functionChanges.every(change => change !== undefined && modifiesFunctionInPlace(change));
     return changes.map((entry) => {
@@ -74,7 +70,7 @@ export function gate(changes: readonly unknown[], noResourceChanges: boolean): V
         if (change === undefined) { return { summary: JSON.stringify(entry) ?? 'undefined', refusal: 'not a resource change record' }; }
         const text = (value: unknown): string => typeof value === 'string' ? value : '?';
         const summary = [text(change.Action), text(change.LogicalResourceId), text(change.ResourceType), `Replacement=${text(change.Replacement)}`, `PolicyAction=${text(change.PolicyAction)}`].join(' ');
-        const refusal = noResourceChanges ? 'no resource may change in the takeover' : refusalOf(change, functionStays);
+        const refusal = refusalOf(change, functionStays);
         return refusal === undefined ? { summary } : { summary, refusal };
     });
 }

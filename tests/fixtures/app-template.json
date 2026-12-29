@@ -1,0 +1,93 @@
+{
+    "AWSTemplateFormatVersion": "2010-09-09",
+    "Description": "wildduck-mcp production service: rendered from infra/app.yml by scripts/cfn-template.ts, deployed by scripts/cfn-deploy.ts",
+    "Resources": {
+        "ApiLogGroup": {
+            "Type": "AWS::Logs::LogGroup",
+            "Properties": { "LogGroupName": "/aws/lambda/wildduck-mcp-prod-api", "RetentionInDays": 14 }
+        },
+        "ApiLambdaFunction": {
+            "Type": "AWS::Lambda::Function",
+            "Properties": {
+                "Code": {
+                    "S3Bucket": "wildduck-mcp-artifacts-example",
+                    "S3Key": "serverless/wildduck-mcp/prod/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.zip"
+                },
+                "Handler": "handler.handler",
+                "Runtime": "nodejs26.x",
+                "FunctionName": "wildduck-mcp-prod-api",
+                "MemorySize": 1024,
+                "Timeout": 60,
+                "Architectures": ["arm64"],
+                "Environment": {
+                    "Variables": {
+                        "PUBLIC_BASE_URL": { "Fn::ImportValue": "wildduck-mcp-prod-public-origin" },
+                        "AUTH_KEYRING_PARAMETER": "/wildduck-mcp/prod/auth-keyring",
+                        "WILDDUCK_DOT_AS_PLUS": "true",
+                        "WILDDUCK_STRIP_REPLY_SUFFIX": "true",
+                        "DOWNLOAD_BUCKET_NAME": { "Fn::ImportValue": "wildduck-mcp-prod-download-bucket" },
+                        "CREDENTIAL_TABLE_NAME": { "Ref": "CredentialTable" }
+                    }
+                },
+                "Role": "arn:aws:iam::111122223333:role/wildduck-mcp-prod-execution"
+            },
+            "DependsOn": ["ApiLogGroup"]
+        },
+        "ApiLambdaFunctionUrl": {
+            "Type": "AWS::Lambda::Url",
+            "Properties": {
+                "AuthType": "NONE",
+                "TargetFunctionArn": { "Fn::GetAtt": ["ApiLambdaFunction", "Arn"] }
+            }
+        },
+        "ApiLambdaPermissionFnUrl": {
+            "Type": "AWS::Lambda::Permission",
+            "Properties": {
+                "FunctionName": { "Fn::GetAtt": ["ApiLambdaFunction", "Arn"] },
+                "Action": "lambda:InvokeFunctionUrl",
+                "Principal": "*",
+                "FunctionUrlAuthType": "NONE"
+            }
+        },
+        "ApiLambdaPermissionFnUrlInvokeFunction": {
+            "Type": "AWS::Lambda::Permission",
+            "Properties": {
+                "FunctionName": { "Fn::GetAtt": ["ApiLambdaFunction", "Arn"] },
+                "Action": "lambda:InvokeFunction",
+                "Principal": "*",
+                "InvokedViaFunctionUrl": true
+            }
+        },
+        "CredentialTable": {
+            "Type": "AWS::DynamoDB::Table",
+            "DeletionPolicy": "Retain",
+            "UpdateReplacePolicy": "Retain",
+            "Properties": {
+                "TableName": "wildduck-mcp-prod-state",
+                "TableClass": "STANDARD",
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
+                "AttributeDefinitions": [
+                    { "AttributeName": "pk", "AttributeType": "S" },
+                    { "AttributeName": "sk", "AttributeType": "S" }
+                ],
+                "KeySchema": [
+                    { "AttributeName": "pk", "KeyType": "HASH" },
+                    { "AttributeName": "sk", "KeyType": "RANGE" }
+                ],
+                "TimeToLiveSpecification": { "AttributeName": "expiresAt", "Enabled": true },
+                "SSESpecification": { "SSEEnabled": true },
+                "PointInTimeRecoverySpecification": { "PointInTimeRecoveryEnabled": false },
+                "Tags": [{ "Key": "Project", "Value": "wildduck-mcp" }]
+            }
+        }
+    },
+    "Outputs": {
+        "ApiLambdaFunctionUrl": {
+            "Description": "Lambda Function URL",
+            "Value": { "Fn::GetAtt": ["ApiLambdaFunctionUrl", "FunctionUrl"] }
+        },
+        "PublicBaseUrl": { "Value": { "Fn::ImportValue": "wildduck-mcp-prod-public-origin" } },
+        "CredentialTableName": { "Value": { "Ref": "CredentialTable" } }
+    }
+}

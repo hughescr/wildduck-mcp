@@ -35,6 +35,16 @@ export interface Settings { bucket: string; roleArn: string; keyringParameter: s
 
 export const isObject = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
 export const sha256Hex = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
+/** Every path at which two JSON values differ. The order of object keys does not matter. */
+export function differences(live: unknown, rendered: unknown, path = ''): string[] {
+    if (Array.isArray(live) && Array.isArray(rendered) && live.length === rendered.length) {
+        return live.flatMap((value, index) => differences(value, rendered[index], `${path}[${index}]`));
+    }
+    if (isObject(live) && isObject(rendered)) {
+        return [...new Set([...Object.keys(live), ...Object.keys(rendered)])].flatMap(key => differences(live[key], rendered[key], path ? `${path}.${key}` : key));
+    }
+    return Object.is(live, rendered) ? [] : [`${path}: live ${JSON.stringify(live) ?? '(absent)'}, rendered ${JSON.stringify(rendered) ?? '(absent)'}`];
+}
 /** The S3 key of the zip whose bytes have this sha256. */
 export const artifactKey = (sha256: string): string => `${ARTIFACT_PREFIX}${sha256}.zip`;
 

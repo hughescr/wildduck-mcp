@@ -48,9 +48,6 @@
     "package": "bun scripts/cfn-template.ts --allow-placeholders --out dist/template.json",
     "deploy:plan": "bun scripts/cfn-deploy.ts --plan",
     "deploy": "bun scripts/cfn-deploy.ts",
-    "takeover:check": "bun scripts/cfn-equivalence.ts",
-    "takeover:plan": "bun scripts/cfn-deploy.ts --plan --takeover",
-    "takeover": "bun scripts/cfn-deploy.ts --takeover",
     "postversion": "bash scripts/postversion.sh",
     "gitflow:init": "bash scripts/init-gitflow.sh",
     "test:release": "bash scripts/test-release.sh"

@@ -139,10 +139,9 @@ The application stack `wildduck-mcp-prod` is plain CloudFormation. `infra/app.ym
 The deployment creates one change set, reads all of it, and executes exactly that change set only if every change in it is allowed:
 
 - the function `ApiLambdaFunction` or its log group is modified in place;
-- the Function URL or one of its two permissions is listed only because CloudFormation re-evaluates the function's ARN, which such a change of the function leaves alone;
-- a published function version leaves the stack and is retained in AWS.
+- the Function URL or one of its two permissions is listed only because CloudFormation re-evaluates the function's ARN, which such a change of the function leaves alone.
 
-Everything else is refused, above all any change to the credentials table, an edit of the Function URL or a permission, any other replacement, and any new resource. Make such a change by hand, after thinking about the users' credentials and the CloudFront origin. The script also refuses a wrong AWS account, stack status or stack tag, stops if another update changes the stack meanwhile, waits for its own update, fails if CloudFormation rolls it back, and fails if the Function URL changed. A deployment that would change nothing succeeds. Exit code 124 means that the outcome is unknown and the update may still be running: check the stack before anything else.
+Everything else is refused, above all any change to the credentials table, an edit of the Function URL or a permission, any other replacement, any new resource, and the removal of any resource. Make such a change by hand, after thinking about the users' credentials and the CloudFront origin. The script also refuses a wrong AWS account, stack status or stack tag, stops if another update changes the stack meanwhile, waits for its own update, fails if CloudFormation rolls it back, and fails if the Function URL changed. A deployment that would change nothing succeeds. Exit code 124 means that the outcome is unknown and the update may still be running: check the stack before anything else.
 
 The zip is stored as `serverless/wildduck-mcp/prod/sha256/<sha256>.zip` in the artifact bucket, with the release version and the commit that first stored it in its S3 metadata. A stored zip is never overwritten: if it is already there, the deployment verifies its bytes instead. The same source builds the same zip. Lambda runs the unpublished code; no function version is published.
 
@@ -159,32 +158,6 @@ Then, with no CI deployment running, export administrator AWS credentials (the s
 bun run deploy:plan   # prints the verdict, deletes the change set, uploads nothing
 bun run deploy
 ```
-
-### Taking over the stack from the Serverless Framework
-
-While the stack has the output `ServerlessDeploymentBucketName`, every deployment, plan and rollback except the takeover is refused. An administrator takes the stack over once, with the same credentials and settings as above. The takeover changes no resource: it replaces the Description and drops that output and the export of `ApiLambdaFunctionUrl`, which no stack imports (CloudFormation refuses to drop an export that is in use).
-
-```sh
-aws cloudformation get-template --region us-west-2 --stack-name wildduck-mcp-prod \
-  --template-stage Original --query TemplateBody --output json > "$TMPDIR/live.json"
-bun run takeover:check "$TMPDIR/live.json"   # must report no unexpected difference
-bun run takeover:plan "$TMPDIR/live.json"    # must report 0 resource changes
-bun run takeover "$TMPDIR/live.json"
-```
-
-Before the next deployment, copy the running zip to its content-addressed key, so that a rollback can reach it. Record the running release and its commit, and check the copy with a plan, which verifies its bytes:
-
-```sh
-VERSION=1.0.0 COMMIT=5639489b744711786c22489f8c48d3bab9027a1b
-KEY=$(jq -r '.Resources.ApiLambdaFunction.Properties.Code.S3Key' "$TMPDIR/live.json")
-SHA256=$(jq -r '.Resources[] | select(.Type == "AWS::Lambda::Version").Properties.CodeSha256' "$TMPDIR/live.json" | base64 -d | xxd -p -c 64)
-aws s3 cp --region us-west-2 "s3://$AWS_DEPLOYMENT_BUCKET_NAME/$KEY" \
-  "s3://$AWS_DEPLOYMENT_BUCKET_NAME/serverless/wildduck-mcp/prod/sha256/$SHA256.zip" \
-  --metadata-directive REPLACE --metadata "version=$VERSION,commit=$COMMIT"
-bun run deploy:plan --artifact "$SHA256"
-```
-
-That deployment also drops the stack's published version and the output `ApiLambdaFunctionQualifiedArn`; the version itself stays in AWS.
 
 ### Verification
 
