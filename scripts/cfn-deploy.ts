@@ -12,7 +12,7 @@
  * unknown, the update may still be running. Uses only Bun and Node built-ins and the AWS CLI.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -222,16 +222,25 @@ async function deploy(rt: Runtime, plan: Plan, planOnly: boolean, scratch: strin
         if (!await discardChangeSet()) { throw new Stop('nothing was executed, but the change set still exists'); }
         rt.out(message);
     };
+    /** The checks hold only for the stack as it was before the change set: stops when it is no longer the same. */
+    const refuseConcurrentUpdate = async (): Promise<void> => {
+        const concurrent = differences(stack.state, (await readLive(rt, target.account, stack.id)).state);
+        if (concurrent.length > 0) { throw new Stop(`the stack changed while this deployment was being checked: ${concurrent.join('; ')}`); }
+    };
+    // In a private file, because other processes can read the arguments of a command.
+    const templateFile = join(scratch, 'template.json');
+    writeFileSync(templateFile, plan.template, { mode: 0o600, flag: 'wx' });
     try {
         const { Id: changeSet, StackId: changedStack } = await call(rt, 'cloudformation', 'create-change-set', '--stack-name', stack.id, '--change-set-type', 'UPDATE',
             '--change-set-name', name, '--description', `template sha256 ${sha256Hex(plan.template)}`,
-            '--template-body', plan.template, '--tags', JSON.stringify(Object.entries(STACK_TAGS).map(([Key, Value]) => ({ Key, Value }))));
+            '--template-body', `file://${templateFile}`,'--tags', JSON.stringify(Object.entries(STACK_TAGS).map(([Key, Value]) => ({ Key, Value }))));
         if (typeof changeSet !== 'string' || !changeSet.startsWith(`arn:aws:cloudformation:${REGION}:${target.account}:changeSet/${name}/`) || changedStack !== stack.id) {
             throw new Stop('create-change-set did not return this change set of this stack');
         }
         const changes = await readChangeSet(rt, stack.id, changeSet);
         if (changes === undefined) {
             if (resourcesDiffer) { throw new Stop('CloudFormation reports nothing to change, but the template changes a resource'); }
+            await refuseConcurrentUpdate();
             await finishUnexecuted('Nothing to change: the stack already matches the template.');
             return;
         }
@@ -240,10 +249,8 @@ async function deploy(rt: Runtime, plan: Plan, planOnly: boolean, scratch: strin
         for (const { summary, refusal } of verdicts) { rt.out(refusal === undefined ? `  ok       ${summary}` : `  REFUSED  ${summary}: ${refusal}`); }
         if (verdicts.some(verdict => verdict.refusal !== undefined)) { throw new Stop('the change set was refused'); }
         if (changes.length === 0 && resourcesDiffer) { throw new Stop('the change set lists no resource change, but the template changes a resource'); }
-        // The checks above hold only for the stack as it was before the change set. An update that
-        // starts after this one makes the change set obsolete, and CloudFormation refuses to execute it.
-        const concurrent = differences(stack.state, (await readLive(rt, target.account, stack.id)).state);
-        if (concurrent.length > 0) { throw new Stop(`the stack changed while this deployment was being checked: ${concurrent.join('; ')}`); }
+        // An update that starts after this check makes the change set obsolete, and CloudFormation refuses to execute it.
+        await refuseConcurrentUpdate();
         if (planOnly) {
             await finishUnexecuted('Plan accepted; nothing was executed.');
             return;

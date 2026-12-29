@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { type AwsResult, main } from '../scripts/cfn-deploy';
 import { artifactKey, type JsonObject, readSettings, render, serialize, sha256Hex } from '../scripts/cfn-template';
 
@@ -74,6 +74,7 @@ async function deploy(argv: string[], script: Script = {}, env: Record<string, s
     let clock = 0;
     let requestToken = '';
     let changeSetName = '';
+    let template = '';
     const code = await main(argv, {
         aws: (args): Promise<AwsResult> => {
             calls.push([...args]);
@@ -84,7 +85,14 @@ async function deploy(argv: string[], script: Script = {}, env: Record<string, s
             seen[operation] = index + 1;
             const reply = replies[Math.min(index, replies.length - 1)] ?? {};
             if (operation === 'cloudformation execute-change-set') { requestToken = flag(args, '--client-request-token'); }
-            if (operation === 'cloudformation create-change-set') { changeSetName = flag(args, '--change-set-name'); }
+            if (operation === 'cloudformation create-change-set') {
+                changeSetName = flag(args, '--change-set-name');
+                const file = /^file:\/\/(\/.*)$/u.exec(flag(args, '--template-body'))?.[1];
+                if (file === undefined) { throw new Error('the template was not passed as a file'); }
+                // Read now, as aws does: the file is gone after the run.
+                template = readFileSync(file, 'utf8');
+                expect([dirname(file), file].map(path => statSync(path).mode & 0o777)).toEqual([0o700, 0o600]);
+            }
             if ('timeout' in reply) { return Promise.resolve({ code: 137, stdout: '', stderr: '', timedOut: true }); }
             if (typeof reply.fail === 'string') { return Promise.resolve({ code: 254, stdout: '', stderr: reply.fail, timedOut: false }); }
             if (operation === 's3api get-object') { writeFileSync(args.at(-1) ?? '', stored); }
@@ -99,14 +107,27 @@ async function deploy(argv: string[], script: Script = {}, env: Record<string, s
     });
     const operations = calls.map(args => args[1] ?? '');
     const argument = (operation: string, name: string) => flag(calls.find(entry => entry[1] === operation) ?? [], name);
-    return { code, out: out.join('\n'), err: err.join('\n'), calls, operations, argument };
+    return { code, out: out.join('\n'), err: err.join('\n'), calls, operations, argument, template };
 }
 type Run = Awaited<ReturnType<typeof deploy>>;
-/** Refused after the change set was made: it is deleted, and nothing is uploaded or executed. */
+/** The change set was made and deleted, and nothing was uploaded or executed. */
 const expectDiscarded = (run: Run) => {
+    expect(run.operations).toContain('create-change-set');
     expect(run.operations).not.toContain('execute-change-set');
     expect(run.operations).not.toContain('put-object');
     expect(run.operations.at(-1)).toBe('delete-change-set');
+};
+/** Refused for this reason after the change set was made. */
+const expectRefused = (run: Run, reason: string) => {
+    expect(run.err).toContain(reason);
+    expect(run.code).toBe(1);
+    expectDiscarded(run);
+};
+/** Accepted with this verdict, without an execution. */
+const expectAccepted = (run: Run, verdict: string) => {
+    expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: '' });
+    expect(run.out).toContain(verdict);
+    expectDiscarded(run);
 };
 
 describe('a deployment', () => {
@@ -117,7 +138,8 @@ describe('a deployment', () => {
             'get-caller-identity', 'describe-stacks', 'get-template', 'create-change-set', 'describe-change-set', 'describe-change-set',
             'describe-stacks', 'get-template', 'put-object','execute-change-set', 'describe-stack-events', 'describe-stack-events', 'describe-stacks',
         ]);
-        expect(run.argument('create-change-set', '--template-body')).toBe(TEMPLATE);
+        expect(run.template).toBe(TEMPLATE);
+        expect(existsSync(run.argument('create-change-set', '--template-body').slice('file://'.length))).toBe(false);
         expect(run.argument('create-change-set', '--stack-name')).toBe(STACK_ID);
         expect(run.argument('create-change-set', '--change-set-type')).toBe('UPDATE');
         expect(JSON.parse(run.argument('create-change-set', '--tags') ?? '')).toEqual([{ Key: 'Project', Value: 'wildduck-mcp' }, { Key: 'STAGE', Value: 'prod' }]);
@@ -150,27 +172,30 @@ describe('a deployment', () => {
         expect(damaged.operations.at(-1)).toBe('delete-change-set');
     });
 
-    test.each<[string, Script]>([
-        ['a later update', { 'cloudformation describe-stacks': [stack(), stack({ LastUpdatedTime: '2026-12-28T00:00:00Z' })] }],
-        ['an update in progress', { 'cloudformation describe-stacks': [stack(), stack({ StackStatus: 'UPDATE_IN_PROGRESS' })] }],
-        ['a service role', { 'cloudformation describe-stacks': [stack(), stack({ RoleARN: 'arn:aws:iam::111122223333:role/x' })] }],
-        ['other tags', { 'cloudformation describe-stacks': [stack(), stack({ Tags: [] })] }],
-        ['another Function URL', { 'cloudformation describe-stacks': [stack(), stack({}, 'https://new.lambda-url.us-west-2.on.aws/')] }],
-        ['another template', { 'cloudformation get-template': [...happy['cloudformation get-template'] ?? [], { TemplateBody: TEMPLATE }] }],
-    ])('stops when the stack has %s after its change set was checked', async (_label, script) => {
-        for (const argv of [files(), [...files(), '--plan']]) {
-            const run = await deploy(argv, script);
-            expect(run.code).toBe(1);
-            expectDiscarded(run);
-            expect(run.calls.filter(args => args[1] === 'describe-stacks').map(args => flag(args, '--stack-name'))).toEqual(['wildduck-mcp-prod', STACK_ID]);
+    const changed = 'the stack changed while this deployment was being checked: ';
+    test.each<[string, { stack?: JsonObject; template?: JsonObject }, string]>([
+        ['a later update', { stack: stack({ LastUpdatedTime: '2026-12-28T00:00:00Z' }) }, `${changed}LastUpdatedTime`],
+        ['an update in progress', { stack: stack({ StackStatus: 'UPDATE_IN_PROGRESS' }) }, 'the stack is UPDATE_IN_PROGRESS'],
+        ['a service role', { stack: stack({ RoleARN: 'arn:aws:iam::111122223333:role/x' }) }, 'service role'],
+        ['other tags', { stack: stack({ Tags: [] }) }, 'tags are not the expected ones'],
+        ['another Function URL', { stack: stack({}, 'https://new.lambda-url.us-west-2.on.aws/') }, `${changed}Outputs.ApiLambdaFunctionUrl`],
+        ['another template', { template: render(readSettings(ENV), artifactKey('1'.repeat(64))) }, `${changed}Template.Resources.ApiLambdaFunction.Properties.Code.S3Key`],
+    ])('stops when the stack has %s after its change set was checked, also when that would change nothing', async (_label, after, reason) => {
+        for (const [script, before] of [[{}, happy['cloudformation get-template']?.[0]], [noChange(), { TemplateBody: TEMPLATE }]] as const) {
+            for (const argv of [files(), [...files(), '--plan']]) {
+                const run = await deploy(argv, {
+                    ...script, 'cloudformation describe-stacks': [stack(), after.stack ?? stack()],
+                    'cloudformation get-template': [before ?? {}, after.template ? { TemplateBody: after.template } : before ?? {}],
+                });
+                expectRefused(run, reason);
+                expect(run.calls.filter(args => args[1] === 'describe-stacks').map(args => flag(args, '--stack-name'))).toEqual(['wildduck-mcp-prod', STACK_ID]);
+            }
         }
     });
 
     test('is refused when the change set lists no change although a resource differs', async () => {
         const run = await deploy(files(), { 'cloudformation describe-change-set': [changeSet({ Changes: undefined })] });
-        expect(run.code).toBe(1);
-        expect(run.err).toContain('lists no resource change');
-        expectDiscarded(run);
+        expectRefused(run, 'lists no resource change');
         // Without a difference it is an update of the outputs or the Description only.
         const outputsOnly = { 'cloudformation describe-change-set': [changeSet({ Changes: undefined })], 'cloudformation get-template': [{ TemplateBody: TEMPLATE }] };
         expect((await deploy(files(), outputsOnly)).operations).toContain('execute-change-set');
@@ -187,79 +212,90 @@ describe('a deployment', () => {
         }
     });
 
-    test.each<[string, Reply]>([['a lost answer', { timeout: true }], ['the answer of another change set', { Id: CHANGE_SET.replace('THIS SET', 'other'), StackId: STACK_ID }], ['the answer of another stack', { Id: CHANGE_SET, StackId: 'other' }]])('%s to the creation stops it, and the change set is deleted by its name', async (_label, reply) => {
+    const notThisOne = 'create-change-set did not return this change set of this stack';
+    test.each<[string, Reply, string]>([
+        ['a lost answer', { timeout: true }, 'create-change-set timed out'],
+        ['the answer of another change set', { Id: CHANGE_SET.replace('THIS SET', 'other'), StackId: STACK_ID }, notThisOne],
+        ['the answer of another stack', { Id: CHANGE_SET, StackId: 'other' }, notThisOne],
+    ])('%s to the creation stops it, and the change set is deleted by its name', async (_label, reply, reason) => {
         const run = await deploy(files(), { 'cloudformation create-change-set': [reply] });
-        expect(run.code).toBe(1);
-        expectDiscarded(run);
+        expectRefused(run, reason);
         expect(run.argument('delete-change-set', '--change-set-name')).toBe(run.argument('create-change-set', '--change-set-name'));
         expect(run.argument('delete-change-set', '--stack-name')).toBe(STACK_ID);
     });
 
     test('a repeated page token, or a later page of a change set that is no longer available, stops it', async () => {
-        for (const later of [changeSet({ NextToken: 'two' }), changeSet({ ExecutionStatus: 'OBSOLETE' }), changeSet({ Tags: [] })]) {
-            const run = await deploy(files(), { 'cloudformation describe-change-set': [changeSet({ NextToken: 'two' }), later] });
-            expect(run.code).toBe(1);
-            expectDiscarded(run);
+        for (const [later, reason] of [[{ NextToken: 'two' }, 'repeated page token'], [{ ExecutionStatus: 'OBSOLETE' }, 'CREATE_COMPLETE/OBSOLETE'], [{ Tags: [] }, 'other tags than the ones sent']] as const) {
+            expectRefused(await deploy(files(), { 'cloudformation describe-change-set': [changeSet({ NextToken: 'two' }), changeSet(later)] }), reason);
         }
     });
 
     test('--plan checks everything, deletes the change set and uploads nothing', async () => {
-        const run = await deploy([...files(), '--plan']);
-        expect(run.code).toBe(0);
-        expect(run.out).toContain('Plan accepted');
-        expectDiscarded(run);
-        const refused = await deploy([...files(), '--plan'], { 'cloudformation describe-change-set': [changeSet({ Changes: [tableChange] })] });
-        expect(refused.code).toBe(1);
-        expectDiscarded(refused);
+        expectAccepted(await deploy([...files(), '--plan']), 'Plan accepted');
+        expectRefused(await deploy([...files(), '--plan'], { 'cloudformation describe-change-set': [changeSet({ Changes: [tableChange] })] }), 'the change set was refused');
+    });
+
+    test('without options it deploys dist/function.zip of the current directory', async () => {
+        const checkout = mkdtempSync(join(scratch, 'manual-'));
+        mkdirSync(join(checkout, 'dist'));
+        const start = process.cwd();
+        process.chdir(checkout);
+        try {
+            const missing = await deploy([]);
+            expect(missing).toMatchObject({ code: 1, calls: [] });
+            expect(missing.err).toContain('dist/function.zip');
+            writeFileSync(join(checkout, 'dist', 'function.zip'), 'default zip');
+            const run = await deploy([]);
+            expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: '' });
+            expect(run.template).toBe(serialize(render(readSettings(ENV), artifactKey(sha256Hex('default zip')))));
+            expect(run.argument('put-object', '--body')).toBe('dist/function.zip');
+            expect(run.argument('put-object', '--key')).toBe(artifactKey(sha256Hex('default zip')));
+            expect(run.operations).toContain('execute-change-set');
+            expectAccepted(await deploy(['--plan']), 'Plan accepted');
+        } finally {
+            process.chdir(start);
+        }
     });
 
     test.each([EMPTY, 'No updates are to be performed.'])('deploying what is already live is a success: %s', async (reason) => {
-        const run = await deploy(files(), { ...noChange(reason), ...upToDate });
-        expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: '' });
-        expectDiscarded(run);
+        for (const argv of [files(), [...files(), '--plan']]) {
+            expectAccepted(await deploy(argv, { ...noChange(reason), ...upToDate }), 'Nothing to change');
+        }
     });
 
     test('an empty change set is an error when the live template has other code', async () => {
-        const run = await deploy(files(), noChange());
-        expect(run.code).toBe(1);
-        expect(run.err).toContain('nothing to change, but the template changes a resource');
-        expectDiscarded(run);
+        expectRefused(await deploy(files(), noChange()), 'nothing to change, but the template changes a resource');
     });
 
     test('any other failed change set is an error', async () => {
         const run = await deploy(files(), { 'cloudformation describe-change-set': [changeSet({ Status: 'FAILED', ExecutionStatus: 'UNAVAILABLE', StatusReason: `Hook failed. ${EMPTY}` })] });
-        expect(run.code).toBe(1);
-        expect(run.err).toContain('Hook failed');
-        expectDiscarded(run);
+        expectRefused(run, 'Hook failed');
     });
 
     test('a change set that never becomes ready is given up', async () => {
         const run = await deploy(files(), { 'cloudformation describe-change-set': [changeSet({ Status: 'CREATE_PENDING' })] });
-        expect(run.code).toBe(1);
-        expect(run.err).toContain('not ready in time');
-        expectDiscarded(run);
+        expectRefused(run, 'not ready in time');
     });
 
     test('reads every page: a refused change on the last page stops it', async () => {
         const run = await deploy(files(), { 'cloudformation describe-change-set': [changeSet({ NextToken: 'two' }), changeSet({ Changes: undefined, NextToken: 'three' }), changeSet({ Changes: [tableChange] })] });
-        expect(run.code).toBe(1);
         expect(run.out).toContain('REFUSED  Remove CredentialTable');
         expect(run.calls.filter(args => args[1] === 'describe-change-set').map(args => args.at(-1))).toEqual(['--no-paginate', 'two', 'three']);
-        expectDiscarded(run);
+        expectRefused(run, 'the change set was refused');
     });
 
-    test.each<[string, JsonObject]>([
-        ['a list of changes that is not a list', { Changes: {} }], ['a null list of changes', { Changes: null }], ['a malformed page token', { NextToken: '' }],
-        ['another change set', { ChangeSetId: 'other' }], ['another stack', { StackId: 'other' }], ['other tags', { Tags: [] }], ['an unavailable change set', { ExecutionStatus: 'OBSOLETE' }],
-    ])('refuses %s', async (_label, over) => {
-        const run = await deploy(files(), { 'cloudformation describe-change-set': [changeSet(over)] });
-        expect(run.code).toBe(1);
-        expectDiscarded(run);
+    test.each<[string, JsonObject, string]>([
+        ['a list of changes that is not a list', { Changes: {} }, 'malformed page'], ['a null list of changes', { Changes: null }, 'malformed page'], ['a malformed page token', { NextToken: '' }, 'malformed or repeated page token'],
+        ['another change set', { ChangeSetId: 'other' }, 'another change set or stack'], ['another stack', { StackId: 'other' }, 'another change set or stack'],
+        ['other tags', { Tags: [] }, 'other tags than the ones sent'], ['an unavailable change set', { ExecutionStatus: 'OBSOLETE' }, 'CREATE_COMPLETE/OBSOLETE'],
+    ])('refuses %s', async (_label, over, reason) => {
+        expectRefused(await deploy(files(), { 'cloudformation describe-change-set': [changeSet(over)] }), reason);
     });
 
     test('a failed upload stops it before execution', async () => {
         const run = await deploy(files(), { 's3api put-object': [{ fail: 'An error occurred (BadDigest)' }] });
         expect(run.code).toBe(1);
+        expect(run.err).toContain('could not store the zip: An error occurred (BadDigest)');
         expect(run.operations).not.toContain('execute-change-set');
         expect(run.operations.at(-1)).toBe('delete-change-set');
     });
@@ -292,12 +328,16 @@ describe('before any change set', () => {
         expect(run.err).toContain(`${id}.Properties.Extra`);
         expect(run.operations).not.toContain('create-change-set');
         delete live.Resources[id];
-        expect((await deploy(files(), { 'cloudformation get-template': [{ TemplateBody: live }] })).err).toContain(`${id} is missing`);
+        const missing = await deploy(files(), { 'cloudformation get-template': [{ TemplateBody: live }] });
+        expect(missing.code).toBe(1);
+        expect(missing.err).toContain(`${id} is missing`);
     });
 
     test('accepts the live template as text and refuses one that is not JSON', async () => {
         expect((await deploy(files(), { 'cloudformation get-template': [{ TemplateBody: TEMPLATE }] })).code).toBe(0);
-        expect((await deploy(files(), { 'cloudformation get-template': [{ TemplateBody: 'Resources: {}' }] })).err).toContain('did not return a JSON template');
+        const refused = await deploy(files(), { 'cloudformation get-template': [{ TemplateBody: 'Resources: {}' }] });
+        expect(refused.code).toBe(1);
+        expect(refused.err).toContain('did not return a JSON template');
     });
 
     test('refuses files that are not the verified ones, without calling AWS', async () => {
@@ -322,8 +362,13 @@ describe('before any change set', () => {
         const run = await deploy(files({ '--template': placeholder, '--template-sha256': sha256Hex(text) }));
         expect(run).toMatchObject({ code: 1, calls: [] });
         expect(run.err).toContain('without the real deployment settings');
-        for (const argv of [files().slice(0, 6), [...files(), '--artifact', ZIP_SHA], ['--artifact', ZIP_SHA, '--zip', zipFile], ['--unknown'], ['--artifact', 'latest']]) {
-            expect(await deploy(argv)).toMatchObject({ code: 1, calls: [] });
+        for (const [argv, reason] of [
+            [files().slice(0, 6), 'use one of'], [[...files(), '--artifact', ZIP_SHA], 'use one of'], [['--artifact', ZIP_SHA, '--zip', zipFile], 'use one of'],
+            [['--unknown'], '--unknown'], [['--artifact', 'latest'], '64 lower-case'],
+        ] as const) {
+            const refused = await deploy([...argv]);
+            expect(refused).toMatchObject({ code: 1, calls: [] });
+            expect(refused.err).toContain(reason);
         }
     });
 });
@@ -355,6 +400,7 @@ describe('following the update', () => {
     test('a refused execution deletes the change set; an unclear one looks for the update', async () => {
         const refused = await deploy(files(), { 'cloudformation execute-change-set': [{ fail: 'An error occurred (InvalidChangeSetStatus) when calling the ExecuteChangeSet operation: x' }] });
         expect(refused.code).toBe(1);
+        expect(refused.err).toContain('CloudFormation refused to execute the change set: An error occurred (InvalidChangeSetStatus)');
         expect(refused.operations.at(-1)).toBe('delete-change-set');
         for (const reply of [{ timeout: true as const }, { fail: 'Read timeout on endpoint URL' }]) {
             const started = await deploy(files(), { 'cloudformation execute-change-set': [reply] });
@@ -377,13 +423,12 @@ describe('a rollback to a stored artifact', () => {
         const run = await deploy(['--artifact', ZIP_SHA], { 's3api get-object': [{ Metadata: { version: '1.2.3' } }] });
         expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: '' });
         expect(run.argument('get-object', '--key')).toBe(artifactKey(ZIP_SHA));
-        expect(run.argument('create-change-set', '--template-body')).toBe(TEMPLATE);
+        expect(run.template).toBe(TEMPLATE);
         expect(run.out).toContain('1.2.3');
         expect(run.operations).not.toContain('put-object');
         expect(run.operations).toContain('execute-change-set');
         const refused = await deploy(['--artifact', ZIP_SHA], { 's3api get-object': [{}], 'cloudformation describe-change-set': [changeSet({ Changes: [tableChange] })] });
-        expect(refused.code).toBe(1);
-        expectDiscarded(refused);
+        expectRefused(refused, 'the change set was refused');
     });
 
     test('is refused when the artifact is missing or its bytes differ', async () => {
