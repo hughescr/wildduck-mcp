@@ -115,7 +115,7 @@ The nginx site in front of the WildDuck API needs `client_max_body_size 32m;` (a
 
 Main and develop pushes and their pull requests validate and build, and a separate `dynamodb-local` job runs the store's lifecycle test against a pinned DynamoDB Local container (`DYNAMO_LOCAL_MAIL_TEST=1 bun test tests/mail-dynamo.test.ts`, which is not part of `bun run validate`); deployment needs both. The main-only deployment job uses short-lived GitHub OIDC credentials and deploys the exact verified artifact. Bootstrap IAM is administered separately; CI cannot edit IAM. Trust pins the immutable owner/repository IDs and main branch. No long-lived AWS access key is stored in GitHub.
 
-An administrator can create/update the bootstrap stack using `infra/bootstrap.yml` and `CAPABILITY_NAMED_IAM` in the intended region. It expects the existing `GitHubOIDCProvider-Arn` and `CertificateAccepterLambda-Arn` exports. Inspect its outputs and configure repository variables `AWS_DEPLOY_ROLE_ARN`, `AWS_DEPLOYMENT_BUCKET_NAME`, and `AWS_EXECUTION_ROLE_ARN`. Provision the SecureString separately, then set `AUTH_KEYRING_PARAMETER=/wildduck-mcp/prod/auth-keyring` and update bootstrap with the existing Function URL origin as its `FunctionUrlOrigin` parameter. Set `DEPLOY_ENABLED=true` last.
+An administrator can create/update the bootstrap stack using `infra/bootstrap.yml` and `CAPABILITY_NAMED_IAM` in the intended region. It expects the existing `GitHubOIDCProvider-Arn` and `CertificateAccepterLambda-Arn` exports. Inspect its outputs and configure repository variables `AWS_DEPLOY_ROLE_ARN`, `AWS_DEPLOYMENT_BUCKET_NAME`, and `AWS_EXECUTION_ROLE_ARN`. Provision the SecureString separately, then set `AUTH_KEYRING_PARAMETER=/wildduck-mcp/prod/auth-keyring` and update bootstrap with the existing Function URL origin as its `FunctionUrlOrigin` parameter. Set the variables `WILDDUCK_DOT_AS_PLUS` and `WILDDUCK_STRIP_REPLY_SUFFIX` too: unset, they mean `false` and `true`. Every deployment applies the values that it is given, so the GitHub variables and the values exported for a deployment by hand must both equal the live function's, unless you mean to change it. Set `DEPLOY_ENABLED=true` last.
 
 The bootstrap creates a stable CloudFront distribution, two challenge-header policies and A/AAAA records for the approved `wildduck-mcp.rungie.com` hostname in the existing hosted zone. It mirrors the `webservices` certificate/DNS conventions: `Custom::DNSCertificate` invokes the existing shared provider in the stack region to provision an ACM certificate in `us-east-1`, and Route 53 aliases point to the distribution. No `www` alias is needed. It also mirrors `apartment-manager` production retention and the existing HTTP/2+HTTP/3, IPv6 and PriceClass_100 configuration. Unlike their static sites, all OAuth paths disable caching and forward authorization, Origin, cookies and query strings. The native bootstrap stays self-contained so administrators can deploy it directly without an include macro or template-composition service.
 
@@ -142,21 +142,27 @@ The deployment creates one change set, reads all of it, and executes exactly tha
 - the Function URL or one of its two permissions is listed only because CloudFormation re-evaluates the function's ARN, which such a change of the function leaves alone;
 - a published function version leaves the stack and is retained in AWS.
 
-Everything else is refused, above all any change to the credentials table, an edit of the Function URL or a permission, any other replacement, and any new resource. Make such a change by hand, after thinking about the users' credentials and the CloudFront origin. The script also refuses a wrong AWS account, stack status or stack tag, waits for its own update, fails if CloudFormation rolls it back, and fails if the Function URL changed. A deployment that would change nothing succeeds. Exit code 124 means that the outcome is unknown and the update may still be running: check the stack before anything else.
+Everything else is refused, above all any change to the credentials table, an edit of the Function URL or a permission, any other replacement, and any new resource. Make such a change by hand, after thinking about the users' credentials and the CloudFront origin. The script also refuses a wrong AWS account, stack status or stack tag, stops if another update changes the stack meanwhile, waits for its own update, fails if CloudFormation rolls it back, and fails if the Function URL changed. A deployment that would change nothing succeeds. Exit code 124 means that the outcome is unknown and the update may still be running: check the stack before anything else.
 
-The zip is stored as `serverless/wildduck-mcp/prod/sha256/<sha256>.zip` in the artifact bucket, with the release version and the commit in its S3 metadata. The same source builds the same zip. Lambda runs the unpublished code; no function version is published.
+The zip is stored as `serverless/wildduck-mcp/prod/sha256/<sha256>.zip` in the artifact bucket, with the release version and the commit that first stored it in its S3 metadata. A stored zip is never overwritten: if it is already there, the deployment verifies its bytes instead. The same source builds the same zip. Lambda runs the unpublished code; no function version is published.
 
-To deploy by hand, export administrator AWS credentials (the script runs the real `aws` command, so a shell alias or function that supplies credentials has no effect) and the five settings that CI uses (`AWS_DEPLOYMENT_BUCKET_NAME`, `AWS_EXECUTION_ROLE_ARN`, `AUTH_KEYRING_PARAMETER`, `WILDDUCK_DOT_AS_PLUS`, `WILDDUCK_STRIP_REPLY_SUFFIX`), with no CI deployment running:
+To deploy by hand, first install and validate in a shell without AWS credentials, because this runs npm packages:
 
 ```sh
-bun run validate
+bun install --frozen-lockfile --ignore-scripts
+bun run validate      # also builds dist/function.zip
+```
+
+Then, with no CI deployment running, export administrator AWS credentials (the script runs the real `aws` command, so a shell alias or function that supplies credentials has no effect) and the five settings that CI uses (`AWS_DEPLOYMENT_BUCKET_NAME`, `AWS_EXECUTION_ROLE_ARN`, `AUTH_KEYRING_PARAMETER`, `WILDDUCK_DOT_AS_PLUS`, `WILDDUCK_STRIP_REPLY_SUFFIX`), with the live function's values. The deployment scripts run no npm package:
+
+```sh
 bun run deploy:plan   # prints the verdict, deletes the change set, uploads nothing
 bun run deploy
 ```
 
 ### Taking over the stack from the Serverless Framework
 
-While the stack has the output `ServerlessDeploymentBucketName`, every deployment that would change a resource is refused. An administrator takes the stack over once, with the same credentials and settings as above. The takeover changes no resource: it replaces the Description and drops that output and the export of `ApiLambdaFunctionUrl`, which no stack imports (CloudFormation refuses to drop an export that is in use).
+While the stack has the output `ServerlessDeploymentBucketName`, every deployment, plan and rollback except the takeover is refused. An administrator takes the stack over once, with the same credentials and settings as above. The takeover changes no resource: it replaces the Description and drops that output and the export of `ApiLambdaFunctionUrl`, which no stack imports (CloudFormation refuses to drop an export that is in use).
 
 ```sh
 aws cloudformation get-template --region us-west-2 --stack-name wildduck-mcp-prod \
@@ -166,14 +172,16 @@ bun run takeover:plan "$TMPDIR/live.json"    # must report 0 resource changes
 bun run takeover "$TMPDIR/live.json"
 ```
 
-Before the next deployment, copy the running zip to its content-addressed key, so that a rollback can reach it (`VERSION` is the running release):
+Before the next deployment, copy the running zip to its content-addressed key, so that a rollback can reach it. Record the running release and its commit, and check the copy with a plan, which verifies its bytes:
 
 ```sh
+VERSION=1.0.0 COMMIT=5639489b744711786c22489f8c48d3bab9027a1b
 KEY=$(jq -r '.Resources.ApiLambdaFunction.Properties.Code.S3Key' "$TMPDIR/live.json")
 SHA256=$(jq -r '.Resources[] | select(.Type == "AWS::Lambda::Version").Properties.CodeSha256' "$TMPDIR/live.json" | base64 -d | xxd -p -c 64)
 aws s3 cp --region us-west-2 "s3://$AWS_DEPLOYMENT_BUCKET_NAME/$KEY" \
   "s3://$AWS_DEPLOYMENT_BUCKET_NAME/serverless/wildduck-mcp/prod/sha256/$SHA256.zip" \
-  --metadata-directive REPLACE --metadata "version=$VERSION"
+  --metadata-directive REPLACE --metadata "version=$VERSION,commit=$COMMIT"
+bun run deploy:plan --artifact "$SHA256"
 ```
 
 That deployment also drops the stack's published version and the output `ApiLambdaFunctionQualifiedArn`; the version itself stays in AWS.

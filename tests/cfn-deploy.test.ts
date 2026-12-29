@@ -38,6 +38,9 @@ const codeChange = { Type: 'Resource', ResourceChange: { Action: 'Modify', Logic
 const urlChange = { Type: 'Resource', ResourceChange: { Action: 'Modify', LogicalResourceId: 'ApiLambdaFunctionUrl', ResourceType: 'AWS::Lambda::Url', Replacement: 'Conditional', Scope: ['Properties'], Details: [{ Target: { Attribute: 'Properties', Name: 'TargetFunctionArn' }, Evaluation: 'Dynamic', ChangeSource: 'ResourceAttribute', CausingEntity: 'ApiLambdaFunction.Arn' }] } };
 const tableChange = { Type: 'Resource', ResourceChange: { Action: 'Remove', LogicalResourceId: 'CredentialTable', ResourceType: 'AWS::DynamoDB::Table', PolicyAction: 'Retain' } };
 const changeSet = (over: JsonObject = {}): JsonObject => ({ ChangeSetId: CHANGE_SET, StackId: STACK_ID, Status: 'CREATE_COMPLETE', ExecutionStatus: 'AVAILABLE', Tags: TAGS, Changes: [codeChange, urlChange], ...over });
+/** CloudFormation's answer when a change set would change nothing, and the live template for which that is right. */
+const noChange = (StatusReason = EMPTY): Script => ({ 'cloudformation describe-change-set': [changeSet({ Status: 'FAILED', ExecutionStatus: 'UNAVAILABLE', StatusReason, Changes: [] })] });
+const upToDate: Script = { 'cloudformation get-template': [{ TemplateBody: JSON.parse(TEMPLATE) as JsonObject }] };
 /** An event of the update that this run started; the fake fills in its request token. */
 const stackEvent = (status: string, over: JsonObject = {}): JsonObject => ({ PhysicalResourceId: STACK_ID, LogicalResourceId: 'wildduck-mcp-prod', ResourceStatus: status, ClientRequestToken: 'THIS RUN', ...over });
 const events = (...list: JsonObject[]): JsonObject => ({ StackEvents: list });
@@ -57,6 +60,13 @@ const happy: Script = {
     's3api put-object': [{}],
 };
 
+/** The value of a flag that the call must have. */
+function flag(args: readonly string[], name: string): string {
+    const value = args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+    if (!value || value.startsWith('--')) { throw new Error(`aws ${args.slice(0, 2).join(' ')} was called without a value for ${name}`); }
+    return value;
+}
+
 async function deploy(argv: string[], script: Script = {}, env: Record<string, string> = ENV, stored = ZIP) {
     const answers: Script = { ...happy, ...script };
     const seen: Record<string, number> = {};
@@ -75,8 +85,8 @@ async function deploy(argv: string[], script: Script = {}, env: Record<string, s
             const index = seen[operation] ?? 0;
             seen[operation] = index + 1;
             const reply = replies[Math.min(index, replies.length - 1)] ?? {};
-            if (operation === 'cloudformation execute-change-set') { requestToken = args[args.indexOf('--client-request-token') + 1] ?? ''; }
-            if (operation === 'cloudformation create-change-set') { changeSetName = args[args.indexOf('--change-set-name') + 1] ?? ''; }
+            if (operation === 'cloudformation execute-change-set') { requestToken = flag(args, '--client-request-token'); }
+            if (operation === 'cloudformation create-change-set') { changeSetName = flag(args, '--change-set-name'); }
             if ('timeout' in reply) { return Promise.resolve({ code: 137, stdout: '', stderr: '', timedOut: true }); }
             if (typeof reply.fail === 'string') { return Promise.resolve({ code: 254, stdout: '', stderr: reply.fail, timedOut: false }); }
             if (operation === 's3api get-object') { writeFileSync(args.at(-1) ?? '', stored); }
@@ -90,7 +100,7 @@ async function deploy(argv: string[], script: Script = {}, env: Record<string, s
         release: () => ({ version: '9.8.7', commit: 'abc123' }),
     });
     const operations = calls.map(args => args[1] ?? '');
-    const argument = (operation: string, name: string) => { const args = calls.find(entry => entry[1] === operation) ?? []; return args[args.indexOf(name) + 1]; };
+    const argument = (operation: string, name: string) => flag(calls.find(entry => entry[1] === operation) ?? [], name);
     return { code, out: out.join('\n'), err: err.join('\n'), calls, operations, argument };
 }
 type Run = Awaited<ReturnType<typeof deploy>>;
@@ -107,7 +117,7 @@ describe('a deployment', () => {
         expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: '' });
         expect(run.operations).toEqual([
             'get-caller-identity', 'describe-stacks', 'get-template', 'create-change-set', 'describe-change-set', 'describe-change-set',
-            'put-object', 'execute-change-set', 'describe-stack-events', 'describe-stack-events', 'describe-stacks',
+            'describe-stacks', 'get-template', 'put-object','execute-change-set', 'describe-stack-events', 'describe-stack-events', 'describe-stacks',
         ]);
         expect(run.argument('create-change-set', '--template-body')).toBe(TEMPLATE);
         expect(run.argument('create-change-set', '--stack-name')).toBe(STACK_ID);
@@ -117,7 +127,41 @@ describe('a deployment', () => {
         expect(Buffer.from(run.argument('put-object', '--checksum-sha256') ?? '', 'base64').toString('hex')).toBe(ZIP_SHA);
         expect(run.argument('put-object', '--body')).toBe(zipFile);
         expect(run.argument('put-object', '--metadata')).toBe('version=9.8.7,commit=abc123');
-        expect(run.argument('execute-change-set', '--change-set-name')).toBe(CHANGE_SET.replace('THIS SET', run.argument('create-change-set', '--change-set-name') ?? ''));
+        expect(run.argument('put-object', '--if-none-match')).toBe('*');
+        expect(run.argument('execute-change-set', '--change-set-name')).toBe(CHANGE_SET.replace('THIS SET', run.argument('create-change-set', '--change-set-name')));
+        // The token identifies this update's own events, so no two runs may share one.
+        expect((await deploy(files())).argument('execute-change-set', '--client-request-token')).not.toBe(run.argument('execute-change-set', '--client-request-token'));
+    });
+
+    test('a zip that is already stored is verified, not overwritten', async () => {
+        const exists = { fail: 'An error occurred (PreconditionFailed) when calling the PutObject operation: At least one of the pre-conditions you specified did not hold' };
+        const script = { 's3api put-object': [exists], 's3api get-object': [{ Metadata: { version: '1.2.3' } }] };
+        const run = await deploy(files(), script);
+        expect(run.code).toBe(0);
+        expect(run.argument('get-object', '--key')).toBe(artifactKey(ZIP_SHA));
+        expect(run.operations.indexOf('get-object')).toBeLessThan(run.operations.indexOf('execute-change-set'));
+        const damaged = await deploy(files(), script, ENV, 'other bytes');
+        expect(damaged.code).toBe(1);
+        expect(damaged.err).toContain('does not have the sha256 in its name');
+        expect(damaged.operations).not.toContain('execute-change-set');
+        expect(damaged.operations.at(-1)).toBe('delete-change-set');
+    });
+
+    test.each<[string, Script]>([
+        ['a later update', { 'cloudformation describe-stacks': [stack(), stack({ LastUpdatedTime: '2026-12-28T00:00:00Z' })] }],
+        ['an update in progress', { 'cloudformation describe-stacks': [stack(), stack({ StackStatus: 'UPDATE_IN_PROGRESS' })] }],
+        ['a service role', { 'cloudformation describe-stacks': [stack(), stack({ RoleARN: 'arn:aws:iam::111122223333:role/x' })] }],
+        ['other tags', { 'cloudformation describe-stacks': [stack(), stack({ Tags: [] })] }],
+        ['the legacy output', { 'cloudformation describe-stacks': [stack(), legacyStack] }],
+        ['another Function URL', { 'cloudformation describe-stacks': [stack(), stack({}, 'https://new.lambda-url.us-west-2.on.aws/')] }],
+        ['another template', { 'cloudformation get-template': [...happy['cloudformation get-template'] ?? [], { TemplateBody: TEMPLATE }] }],
+    ])('stops when the stack has %s after its change set was checked', async (_label, script) => {
+        for (const argv of [files(), [...files(), '--plan']]) {
+            const run = await deploy(argv, script);
+            expect(run.code).toBe(1);
+            expectDiscarded(run);
+            expect(run.calls.filter(args => args[1] === 'describe-stacks').map(args => flag(args, '--stack-name'))).toEqual(['wildduck-mcp-prod', STACK_ID]);
+        }
     });
 
     test('is refused when the change set lists no change although a resource differs', async () => {
@@ -131,11 +175,14 @@ describe('a deployment', () => {
     });
 
     test('a plan whose change set cannot be deleted fails and names it', async () => {
-        const run = await deploy([...files(), '--plan'], { 'cloudformation delete-change-set': [{ fail: 'Throttling' }] });
-        expect(run.code).toBe(1);
-        expect(run.err).toContain(`could not delete the unexecuted change set ${run.argument('create-change-set', '--change-set-name') ?? '?'}`);
-        expect(run.operations.filter(operation => operation === 'delete-change-set')).toHaveLength(1);
-        expect(run.operations).not.toContain('execute-change-set');
+        // Also when the change set turned out to be empty, with or without --plan.
+        for (const [argv, script] of [[[...files(), '--plan'], {}], [[...files(), '--plan'], { ...noChange(), ...upToDate }], [files(), { ...noChange(), ...upToDate }]] as const) {
+            const run = await deploy([...argv], { ...script, 'cloudformation delete-change-set': [{ fail: 'Throttling' }] });
+            expect(run.code).toBe(1);
+            expect(run.err).toContain(`could not delete the unexecuted change set ${run.argument('create-change-set', '--change-set-name')}`);
+            expect(run.operations.filter(operation => operation === 'delete-change-set')).toHaveLength(1);
+            expect(run.operations).not.toContain('execute-change-set');
+        }
     });
 
     test.each<[string, Reply]>([['a lost answer', { timeout: true }], ['the answer of another change set', { Id: CHANGE_SET.replace('THIS SET', 'other'), StackId: STACK_ID }], ['the answer of another stack', { Id: CHANGE_SET, StackId: 'other' }]])('%s to the creation stops it, and the change set is deleted by its name', async (_label, reply) => {
@@ -164,9 +211,16 @@ describe('a deployment', () => {
         expectDiscarded(refused);
     });
 
-    test.each([EMPTY, 'No updates are to be performed.'])('an empty change set is a success: %s', async (StatusReason) => {
-        const run = await deploy(files(), { 'cloudformation describe-change-set': [changeSet({ Status: 'FAILED', ExecutionStatus: 'UNAVAILABLE', StatusReason, Changes: [] })] });
-        expect(run.code).toBe(0);
+    test.each([EMPTY, 'No updates are to be performed.'])('deploying what is already live is a success: %s', async (reason) => {
+        const run = await deploy(files(), { ...noChange(reason), ...upToDate });
+        expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: '' });
+        expectDiscarded(run);
+    });
+
+    test('an empty change set is an error when the live template has other code', async () => {
+        const run = await deploy(files(), noChange());
+        expect(run.code).toBe(1);
+        expect(run.err).toContain('nothing to change, but the template changes a resource');
         expectDiscarded(run);
     });
 
@@ -310,7 +364,7 @@ describe('following the update', () => {
     });
 
     test.each([['another URL', stack({}, 'https://new.lambda-url.us-west-2.on.aws/')], ['no URL', stack({ Outputs: [] })]])('fails loudly when the stack ends with %s', async (_label, after) => {
-        const run = await deploy(files(), { 'cloudformation describe-stacks': [stack(), after] });
+        const run = await deploy(files(), { 'cloudformation describe-stacks': [stack(), stack(), after] });
         expect(run.code).toBe(1);
         expect(run.err).toContain('THE FUNCTION URL CHANGED');
     });
@@ -319,19 +373,26 @@ describe('following the update', () => {
 describe('the takeover', () => {
     const live = { TemplateBody: JSON.parse(readFileSync(liveFile, 'utf8')) as JsonObject };
 
-    test('a normal deployment is refused until the stack has been taken over', async () => {
-        const run = await deploy(files(), { 'cloudformation describe-stacks': [legacyStack], 'cloudformation get-template': [live] });
+    test('everything else is refused until the stack has been taken over, even without a resource change', async () => {
+        for (const argv of [files(), [...files(), '--plan'], ['--artifact', ZIP_SHA]]) {
+            for (const current of [{ 'cloudformation get-template': [live] }, { ...upToDate, 'cloudformation describe-change-set': [changeSet({ Changes: [] })] }]) {
+                const run = await deploy(argv, { 'cloudformation describe-stacks': [legacyStack], 's3api get-object': [{}], ...current });
+                expect(run.code).toBe(1);
+                expect(run.err).toContain('take it over');
+                expect(run.operations).not.toContain('create-change-set');
+            }
+        }
+    });
+
+    test('is refused when CloudFormation reports nothing to change while the legacy output exists', async () => {
+        const run = await deploy(['--takeover', liveFile], { 'cloudformation describe-stacks': [legacyStack], 'cloudformation get-template': [live], ...noChange() });
         expect(run.code).toBe(1);
-        expect(run.err).toContain('until the stack has been taken over');
-        expect(run.operations).not.toContain('create-change-set');
-        // Also when only CloudFormation, and not the comparison of the templates, reports a change.
-        const listed = await deploy(files(), { 'cloudformation describe-stacks': [legacyStack], 'cloudformation get-template': [{ TemplateBody: TEMPLATE }] });
-        expect(listed.code).toBe(1);
-        expectDiscarded(listed);
+        expect(run.err).toContain('not taken over');
+        expectDiscarded(run);
     });
 
     test('executes a change set without resource changes and uploads nothing', async () => {
-        const script = { 'cloudformation describe-stacks': [legacyStack, stack()], 'cloudformation get-template': [live], 'cloudformation describe-change-set': [changeSet({ Changes: [] })] };
+        const script = { 'cloudformation describe-stacks': [legacyStack, legacyStack, stack()], 'cloudformation get-template': [live], 'cloudformation describe-change-set': [changeSet({ Changes: [] })] };
         const run = await deploy(['--takeover', liveFile], script);
         expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: '' });
         expect(run.operations).toContain('execute-change-set');

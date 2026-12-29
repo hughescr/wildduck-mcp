@@ -76,11 +76,19 @@ async function describeStack(rt: Runtime, name: string): Promise<JsonObject> {
     return stack;
 }
 
-/** The stack as it is now, once the caller, the stack and its tags are the expected ones. */
-async function checkStack(rt: Runtime, account: string): Promise<{ id: string; url: string; legacy: boolean }> {
-    const caller = await call(rt, 'sts', 'get-caller-identity');
-    if (caller.Account !== account) { throw new Stop(`the AWS credentials are for account ${String(caller.Account)}, not ${account}`); }
-    const stack = await describeStack(rt, STACK_NAME);
+interface Live {
+    id: string;
+    url: string;
+    /** Whether the Serverless Framework still owns the stack. */
+    legacy: boolean;
+    template: JsonObject;
+    /** Everything that another update of the stack would change. */
+    state: JsonObject;
+}
+
+/** The stack and its template as they are now, once the stack and its tags are the expected ones. */
+async function readLive(rt: Runtime, account: string, nameOrId: string): Promise<Live> {
+    const stack = await describeStack(rt, nameOrId);
     const id = String(stack.StackId);
     if (!id.startsWith(`arn:aws:cloudformation:${REGION}:${account}:stack/${STACK_NAME}/`)) { throw new Stop(`unexpected stack id ${id}`); }
     if (!UPDATABLE.includes(String(stack.StackStatus))) { throw new Stop(`the stack is ${String(stack.StackStatus)}; an update starts only from ${UPDATABLE.join(', ')}`); }
@@ -91,29 +99,49 @@ async function checkStack(rt: Runtime, account: string): Promise<{ id: string; u
     const outputs = outputsOf(stack);
     const url = outputs[URL_OUTPUT];
     if (typeof url !== 'string' || url === '') { throw new Stop(`the stack has no ${URL_OUTPUT} output`); }
-    return { id, url, legacy: LEGACY_OUTPUT in outputs };
+    const { TemplateBody: body } = await call(rt, 'cloudformation', 'get-template', '--stack-name', id, '--template-stage', 'Original');
+    let template: unknown;
+    try { template = typeof body === 'string' ? JSON.parse(body) : body; } catch { /* refused below */ }
+    if (!isObject(template)) { throw new Stop('get-template did not return a JSON template'); }
+    const state = { StackStatus: stack.StackStatus, LastUpdatedTime: stack.LastUpdatedTime, Tags: tagMap(stack.Tags), Outputs: outputs, Template: template };
+    return { id, url, legacy: LEGACY_OUTPUT in outputs, template, state };
 }
 
 /**
  * Compares the resources with those of the stack's current template, independently of the change
- * set: refuses an edit of the credentials table, the Function URL or its permissions, and with
- * `noResourceChanges` any edit. Returns whether any resource differs.
+ * set: refuses an edit of the credentials table, the Function URL or its permissions, and in a
+ * takeover any edit. Returns whether any resource differs.
  */
-async function checkAgainstLive(rt: Runtime, stackId: string, template: JsonObject, noResourceChanges: boolean): Promise<boolean> {
-    const { TemplateBody: body } = await call(rt, 'cloudformation', 'get-template', '--stack-name', stackId, '--template-stage', 'Original');
-    let live: unknown;
-    try { live = typeof body === 'string' ? JSON.parse(body) : body; } catch { /* refused below */ }
-    if (!isObject(live) || !isObject(live.Resources) || !isObject(template.Resources)) { throw new Stop('get-template did not return a JSON template'); }
+function checkAgainstLive(live: JsonObject, template: JsonObject, takeover: boolean): boolean {
+    if (!isObject(live.Resources) || !isObject(template.Resources)) { throw new Stop('the live or the rendered template has no resources'); }
     for (const id of ['CredentialTable', ...Object.keys(ARN_DEPENDENTS)]) {
         if (!isObject(live.Resources[id]) || !isObject(template.Resources[id])) { throw new Stop(`${id} is missing from the live or the rendered template`); }
         const edits = differences(live.Resources[id], template.Resources[id], id);
         if (edits.length > 0) { throw new Stop(`the template edits ${id}, which no deployment may change: ${edits.join('; ')}`); }
     }
     const edits = differences(live.Resources, template.Resources, 'Resources');
-    if (noResourceChanges && edits.length > 0) {
-        throw new Stop(`no resource may change until the stack has been taken over from the Serverless Framework (README, "Deployment and rollback"):\n  ${edits.join('\n  ')}`);
-    }
+    if (takeover && edits.length > 0) { throw new Stop(`the takeover would change a resource of the live stack:\n  ${edits.join('\n  ')}`); }
     return edits.length > 0;
+}
+
+type Artifact = Pick<ReturnType<typeof targetOf>, 'bucket' | 'key' | 'account'> & { sha256: string };
+
+/** Downloads a stored zip and refuses it unless its bytes have the sha256 in its name. Returns its metadata. */
+async function verifyStored(rt: Runtime, { bucket, key, account, sha256 }: Artifact, scratch: string): Promise<unknown> {
+    const copy = join(scratch, 'function.zip');
+    const { Metadata: metadata } = await call(rt, 's3api', 'get-object', '--bucket', bucket, '--key', key, '--expected-bucket-owner', account, copy);
+    if (sha256Hex(readFileSync(copy)) !== sha256) { throw new Stop(`s3://${bucket}/${key} does not have the sha256 in its name`); }
+    return metadata ?? {};
+}
+
+/** Stores the zip under its digest. Never overwrites: a zip that is already there is verified instead. */
+async function store(rt: Runtime, artifact: Artifact, path: string, scratch: string): Promise<void> {
+    const { version, commit } = rt.release();
+    const stored = await rt.aws(['s3api', 'put-object', '--bucket', artifact.bucket, '--key', artifact.key, '--body', path, '--if-none-match', '*',
+        '--expected-bucket-owner', artifact.account, '--checksum-sha256', Buffer.from(artifact.sha256, 'hex').toString('base64'), '--metadata', `version=${version},commit=${commit}`], CALL_TIMEOUT_MS);
+    if (stored.code === 0) { return; }
+    if (stored.timedOut || !stored.stderr.includes('(PreconditionFailed)')) { throw new Stop(`could not store the zip: ${stored.timedOut ? 'timed out' : stored.stderr.trim()}`); }
+    rt.out(`The zip is already stored: ${JSON.stringify(await verifyStored(rt, artifact, scratch))}`);
 }
 
 /** Waits for the change set and returns every change in it, or undefined when it would change nothing at all. */
@@ -176,15 +204,17 @@ async function waitForUpdate(rt: Runtime, stackId: string, requestToken: string)
 }
 
 /** Creates, checks and (unless `planOnly`) executes the change set for a plan. */
-async function deploy(rt: Runtime, plan: Plan, planOnly: boolean): Promise<void> {
+async function deploy(rt: Runtime, plan: Plan, planOnly: boolean, scratch: string): Promise<void> {
     const template: unknown = JSON.parse(plan.template);
     if (!isObject(template)) { throw new Stop('the template is not a JSON object'); }
     const target = targetOf(template);
     if (plan.zip && target.key !== artifactKey(plan.zip.sha256)) { throw new Stop('the template was not rendered for this zip'); }
-    const stack = await checkStack(rt, target.account);
-    const noResourceChanges = plan.takeover || stack.legacy;
-    if (noResourceChanges) { rt.out('Takeover from the Serverless Framework: no resource may change.'); }
-    const resourcesDiffer = await checkAgainstLive(rt, stack.id, template, noResourceChanges);
+    const caller = await call(rt, 'sts', 'get-caller-identity');
+    if (caller.Account !== target.account) { throw new Stop(`the AWS credentials are for account ${String(caller.Account)}, not ${target.account}`); }
+    const stack = await readLive(rt, target.account, STACK_NAME);
+    if (stack.legacy && !plan.takeover) { throw new Stop(`the stack still has the output ${LEGACY_OUTPUT}: take it over from the Serverless Framework first (README, "Deployment and rollback")`); }
+    if (plan.takeover) { rt.out('Takeover from the Serverless Framework: no resource may change.'); }
+    const resourcesDiffer = checkAgainstLive(stack.template, template, plan.takeover);
 
     const name = `deploy-${randomUUID()}`;
     // Named, not by the ARN in the answer, so that it also works when that answer was lost.
@@ -194,6 +224,12 @@ async function deploy(rt: Runtime, plan: Plan, planOnly: boolean): Promise<void>
         return deleted.code === 0;
     };
     let unexecuted = true;
+    /** Ends a run that executes nothing: it succeeds only if its change set is gone. */
+    const finishUnexecuted = async (message: string): Promise<void> => {
+        unexecuted = false;
+        if (!await discardChangeSet()) { throw new Stop('nothing was executed, but the change set still exists'); }
+        rt.out(message);
+    };
     try {
         const { Id: changeSet, StackId: changedStack } = await call(rt, 'cloudformation', 'create-change-set', '--stack-name', stack.id, '--change-set-type', 'UPDATE',
             '--change-set-name', name, '--description', `template sha256 ${sha256Hex(plan.template)}`,
@@ -203,27 +239,25 @@ async function deploy(rt: Runtime, plan: Plan, planOnly: boolean): Promise<void>
         }
         const changes = await readChangeSet(rt, stack.id, changeSet);
         if (changes === undefined) {
-            rt.out('Nothing to change: the stack already matches the template.');
-            // CloudFormation cannot execute an empty change set, so one that is left over does no harm.
-            await discardChangeSet();
+            if (resourcesDiffer) { throw new Stop('CloudFormation reports nothing to change, but the template changes a resource'); }
+            if (stack.legacy) { throw new Stop(`CloudFormation reports nothing to change, but the stack still has the output ${LEGACY_OUTPUT}: it is not taken over`); }
+            await finishUnexecuted('Nothing to change: the stack already matches the template.');
             return;
         }
-        const verdicts = gate(changes, noResourceChanges);
+        const verdicts = gate(changes, plan.takeover);
         rt.out(`${changes.length} resource change(s).`);
         for (const { summary, refusal } of verdicts) { rt.out(refusal === undefined ? `  ok       ${summary}` : `  REFUSED  ${summary}: ${refusal}`); }
         if (verdicts.some(verdict => verdict.refusal !== undefined)) { throw new Stop('the change set was refused'); }
         if (changes.length === 0 && resourcesDiffer) { throw new Stop('the change set lists no resource change, but the template changes a resource'); }
+        // The checks above hold only for the stack as it was before the change set. An update that
+        // starts after this one makes the change set obsolete, and CloudFormation refuses to execute it.
+        const concurrent = differences(stack.state, (await readLive(rt, target.account, stack.id)).state);
+        if (concurrent.length > 0) { throw new Stop(`the stack changed while this deployment was being checked: ${concurrent.join('; ')}`); }
         if (planOnly) {
-            unexecuted = false;
-            if (!await discardChangeSet()) { throw new Stop('the plan was accepted, but its change set still exists and could be executed'); }
-            rt.out('Plan accepted; nothing was executed.');
+            await finishUnexecuted('Plan accepted; nothing was executed.');
             return;
         }
-        if (plan.zip) {
-            const { version, commit } = rt.release();
-            await call(rt, 's3api', 'put-object', '--bucket', target.bucket, '--key', target.key, '--body', plan.zip.path, '--expected-bucket-owner', target.account,
-                '--checksum-sha256', Buffer.from(plan.zip.sha256, 'hex').toString('base64'), '--metadata', `version=${version},commit=${commit}`);
-        }
+        if (plan.zip) { await store(rt, { ...target, sha256: plan.zip.sha256 }, plan.zip.path, scratch); }
         const requestToken = `deploy-${randomUUID()}`;
         unexecuted = false;
         const executed = await rt.aws(['cloudformation', 'execute-change-set', '--change-set-name', changeSet, '--client-request-token', requestToken], CALL_TIMEOUT_MS);
@@ -277,17 +311,14 @@ export async function main(argv: readonly string[], rt: Runtime): Promise<number
             if (values.artifact !== undefined) {
                 if (!/^[0-9a-f]{64}$/u.test(values.artifact)) { throw new Stop('--artifact needs a sha256 of 64 lower-case hexadecimal digits'); }
                 const template = render(settings, artifactKey(values.artifact));
-                const { bucket, key, account } = targetOf(template);
-                const copy = join(scratch, 'function.zip');
-                const { Metadata: metadata } = await call(rt, 's3api', 'get-object', '--bucket', bucket, '--key', key, '--expected-bucket-owner', account, copy);
-                if (sha256Hex(readFileSync(copy)) !== values.artifact) { throw new Stop(`s3://${bucket}/${key} does not have the sha256 in its name`); }
-                rt.out(`Artifact ${values.artifact}: ${JSON.stringify(metadata ?? {})}`);
+                const metadata = await verifyStored(rt, { ...targetOf(template), sha256: values.artifact }, scratch);
+                rt.out(`Artifact ${values.artifact}: ${JSON.stringify(metadata)}`);
                 return { template: serialize(template), takeover: false };
             }
             const zip = sha256Hex(readFileSync(DEFAULT_ZIP));
             return { template: serialize(render(settings, artifactKey(zip))), takeover: false, zip: { path: DEFAULT_ZIP, sha256: zip } };
         })();
-        await deploy(rt, plan, values.plan);
+        await deploy(rt, plan, values.plan, scratch);
         return 0;
     } catch (error) {
         rt.err(`cfn-deploy: ${error instanceof Error ? error.message : String(error)}`);

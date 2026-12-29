@@ -51,6 +51,15 @@ test('wrong settings are refused, with or without placeholders; missing ones onl
     expect(targetOf(render(settings, 'key'))).toEqual({ bucket: ENV.AWS_DEPLOYMENT_BUCKET_NAME, key: 'key', account: '111122223333' });
 });
 
+test('the code location is exactly a bucket and a key', () => {
+    for (const code of [{ S3ObjectVersion: 'v1' }, { ZipFile: 'x' }, { S3Key: undefined }]) {
+        const template = render(settings, 'key');
+        const { Properties: properties } = template.Resources.ApiLambdaFunction as { Properties: JsonObject };
+        properties.Code = { ...properties.Code as JsonObject, ...code };
+        expect(() => targetOf(template)).toThrow('exactly S3Bucket and S3Key');
+    }
+});
+
 test('the takeover render differs from the live template only in what is expected', () => {
     const live = liveTemplate();
     const takeover = renderTakeover(settings, live);

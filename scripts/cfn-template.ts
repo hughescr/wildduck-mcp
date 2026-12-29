@@ -89,9 +89,10 @@ export function render(settings: Settings, key: string): Template {
 export function targetOf(template: JsonObject): { bucket: string; key: string; account: string } {
     const at = (value: unknown, ...path: string[]): unknown => path.reduce((inner, name) => isObject(inner) ? inner[name] : undefined, value);
     const properties = at(template, 'Resources', FUNCTION_ID, 'Properties');
-    const bucket = at(properties, 'Code', 'S3Bucket');
-    const key = at(properties, 'Code', 'S3Key');
-    if (typeof bucket !== 'string' || typeof key !== 'string') { throw new Error(`the template's ${FUNCTION_ID} has no S3 code location`); }
+    const code = at(properties, 'Code');
+    // Nothing else, above all no S3ObjectVersion: the key names the bytes, and a version could select others.
+    const { S3Bucket: bucket, S3Key: key, ...others } = isObject(code) ? code : {};
+    if (typeof bucket !== 'string' || typeof key !== 'string' || Object.keys(others).length > 0) { throw new Error(`the Code of the template's ${FUNCTION_ID} must be exactly S3Bucket and S3Key`); }
     const account = ROLE_ARN.exec(String(at(properties, 'Role')))?.[1];
     if (account === undefined || account === PLACEHOLDER_ACCOUNT || bucket === PLACEHOLDER_BUCKET) { throw new Error('the template was rendered without the real deployment settings'); }
     if (at(properties, 'Environment', 'Variables', 'AUTH_KEYRING_PARAMETER') !== AUTH_KEYRING_PARAMETER) { throw new Error('Unexpected auth keyring parameter name'); }
