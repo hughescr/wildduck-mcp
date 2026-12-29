@@ -43,8 +43,8 @@ const UPDATABLE = ['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLE
 const FAILED = ['UPDATE_ROLLBACK_COMPLETE', 'UPDATE_ROLLBACK_FAILED', 'UPDATE_FAILED'];
 /** CloudFormation's complete reasons for a change set that would change nothing. */
 const EMPTY_REASONS = ['The submitted information didn\'t contain changes. Submit different information to create a change set.', 'No updates are to be performed.'];
-/** Answers to execute-change-set which prove that no update was started. */
-const EXECUTE_REFUSED = /An error occurred \((?:ValidationError|InvalidChangeSetStatus|ChangeSetNotFound|ChangeSetNotFoundException|AccessDenied|AccessDeniedException|InsufficientCapabilitiesException)\)/u;
+/** Answers to execute-change-set which prove that no update was started, because awsCli sends that request only once. */
+const EXECUTE_REFUSED = /An error occurred \((?:Throttling|ThrottlingException|ValidationError|InvalidChangeSetStatus|ChangeSetNotFound|ChangeSetNotFoundException|AccessDenied|AccessDeniedException|InsufficientCapabilitiesException)\)/u;
 
 class Stop extends Error {
     constructor(message: string, readonly exitCode = 1) { super(message); }
@@ -317,11 +317,14 @@ export async function main(argv: readonly string[], rt: Runtime): Promise<number
     }
 }
 
-async function awsCli(args: readonly string[], timeoutMs: number): Promise<AwsResult> {
+export async function awsCli(args: readonly string[], timeoutMs: number): Promise<AwsResult> {
     try {
+        // Without retries: after a lost answer to a request that started the update, CloudFormation
+        // refuses the repeated one, and that refusal would look as if nothing had been started.
+        const attempts = args[0] === 'cloudformation' && args[1] === 'execute-change-set' ? { AWS_MAX_ATTEMPTS: '1' } : {};
         const child = Bun.spawn(['aws', ...args, '--region', REGION, '--output', 'json'], {
             // The legacy error format holds the code in parentheses, "(PreconditionFailed)", which is how this script recognises errors.
-            stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, AWS_PAGER: '', AWS_CLI_ERROR_FORMAT: 'legacy' }, timeout: timeoutMs, killSignal: 'SIGKILL',
+            stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, AWS_PAGER: '', AWS_CLI_ERROR_FORMAT: 'legacy', ...attempts }, timeout: timeoutMs, killSignal: 'SIGKILL',
         });
         const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
         return { code, stdout, stderr, timedOut: child.signalCode !== null };

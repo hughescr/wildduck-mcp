@@ -398,10 +398,12 @@ describe('following the update', () => {
     });
 
     test('a refused execution deletes the change set; an unclear one looks for the update', async () => {
-        const refused = await deploy(files(), { 'cloudformation execute-change-set': [{ fail: 'An error occurred (InvalidChangeSetStatus) when calling the ExecuteChangeSet operation: x' }] });
-        expect(refused.code).toBe(1);
-        expect(refused.err).toContain('CloudFormation refused to execute the change set: An error occurred (InvalidChangeSetStatus)');
-        expect(refused.operations.at(-1)).toBe('delete-change-set');
+        for (const code of ['InvalidChangeSetStatus', 'Throttling', 'ThrottlingException']) {
+            const refused = await deploy(files(), { 'cloudformation execute-change-set': [{ fail: `An error occurred (${code}) when calling the ExecuteChangeSet operation: x` }] });
+            expect(refused.code).toBe(1);
+            expect(refused.err).toContain(`CloudFormation refused to execute the change set: An error occurred (${code})`);
+            expect(refused.operations.at(-1)).toBe('delete-change-set');
+        }
         for (const reply of [{ timeout: true as const }, { fail: 'Read timeout on endpoint URL' }]) {
             const started = await deploy(files(), { 'cloudformation execute-change-set': [reply] });
             expect(started.code).toBe(0);
@@ -440,6 +442,19 @@ describe('a rollback to a stored artifact', () => {
         expect(damaged.err).toContain('does not have the sha256 in its name');
         for (const run of [missing, damaged]) { expect(run.operations).toEqual(['get-object']); }
     });
+});
+
+test('only the execution of a change set is sent without retries', () => {
+    const bin = join(scratch, 'attempts');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'aws'), '#!/bin/sh\necho "$2 $AWS_MAX_ATTEMPTS" >> "$AWS_LOG"\n');
+    chmodSync(join(bin, 'aws'), 0o755);
+    const log = join(bin, 'aws.log');
+    const code = `const { awsCli } = await import(${JSON.stringify(join(root, 'scripts', 'cfn-deploy.ts'))});
+        for (const operation of ['create-change-set', 'execute-change-set', 'delete-change-set']) { await awsCli(['cloudformation', operation], 10_000); }`;
+    const run = Bun.spawnSync([process.execPath, '-e', code], { env: { PATH: `${bin}:/usr/bin:/bin`, TMPDIR: scratch, AWS_LOG: log, AWS_MAX_ATTEMPTS: '7' } });
+    expect({ code: run.exitCode, err: run.stderr.toString() }).toEqual({ code: 0, err: '' });
+    expect(readFileSync(log, 'utf8')).toBe('create-change-set 7\nexecute-change-set 1\ndelete-change-set 7\n');
 });
 
 test('the command runs without installed packages and passes region, output formats and an empty pager to aws', () => {
