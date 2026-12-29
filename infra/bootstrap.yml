@@ -44,9 +44,10 @@ Resources:
         Name: wildduck-mcp-prod-bearer
         CustomHeadersConfig:
           Items:
+            # A fixed copy of challenge() in src/auth/http.ts: tests/infrastructure.test.ts compares them.
             - Header: WWW-Authenticate
               Value:
-                Fn::Sub: 'Bearer resource_metadata="https://${PublicDomainName}/.well-known/oauth-protected-resource/mcp"'
+                Fn::Sub: 'Bearer resource_metadata="https://${PublicDomainName}/.well-known/oauth-protected-resource/mcp", scope="profile mail:read mail:modify mail:draft mail:send"'
               Override: false
   BasicResponseHeaders:
     Type: AWS::CloudFront::ResponseHeadersPolicy

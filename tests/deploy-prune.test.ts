@@ -69,6 +69,8 @@ function deploy(scenario: Scenario): Outcome {
     });
     const calls = readFileSync(join(dir, 'calls.log'), 'utf8').split('\n').filter(line => line !== '');
     const stderr = result.stderr.toString();
+    // No exit code means a signal ended the script: never an outcome a test here expects.
+    if (result.exitCode === null) { throw new Error(`deploy.sh was killed by ${result.signalCode ?? 'an unknown signal'}; stderr: ${stderr}`); }
     return {
         status: result.exitCode,
         stdout: result.stdout.toString(),

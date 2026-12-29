@@ -1,6 +1,8 @@
 # Authentication foundation
 
-This document describes the internal engine behind the OAuth routes. The issuer is one configured HTTPS origin and its resource is exactly `${issuer}/mcp`.
+This document describes the internal engine behind the OAuth routes. The issuer is one configured HTTPS origin and its resource is exactly `${issuer}/mcp`. The resource serves MCP protocol 2026-07-28 and 2025-11-25 and earlier; authorization is the same for all of them.
+
+Every Bearer challenge comes from `challenge()` in `src/auth/http.ts`. A 401 asks for all supported scopes and adds `error="invalid_token"` only when the request carried a token (RFC 6750). A request that is not a POST needs a well-formed token but gets its 405 before the token is verified, so it costs no database read. A tool call that lacks a permission stays an error result with HTTP 200 and carries an `insufficient_scope` challenge in `_meta["mcp/www_authenticate"]`. Its scope is the union of the granted and the missing scopes, because a new authorization creates a grant with exactly the requested scopes and does not add to the old one.
 
 `src/auth/contracts.ts` is the shared interface. Backend adapters implement `BackendSessionValidator.validate(Connection)` and return valid, expired, or temporary. They must use only the account-bound credential, never the nginx fallback. Browser integration supplies an already authenticated `Connection` and validated `ClientIdentity`; it must obtain explicit consent before issuing a code. Account IDs are immutable. Reconnect replaces credentials only for the same account with a conditional credential generation change. No passwords are persisted.
 

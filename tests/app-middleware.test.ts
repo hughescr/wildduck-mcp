@@ -45,8 +45,8 @@ describe('wildcard middleware covers the whole route set', () => {
             expect([path, response.status]).toEqual([path, 204]);
             expectLayers(response, `OPTIONS ${path}`);
             expect([path, response.headers.get('access-control-allow-origin')]).toEqual([path, '*']);
-            expect([path, response.headers.get('access-control-allow-headers')]).toEqual([path, 'Authorization, Content-Type, MCP-Protocol-Version']);
-            expect([path, response.headers.get('access-control-allow-methods')]).toEqual([path, 'GET, POST, DELETE, OPTIONS']);
+            expect([path, response.headers.get('access-control-allow-headers')]).toEqual([path, 'Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name']);
+            expect([path, response.headers.get('access-control-allow-methods')]).toEqual([path, 'GET, POST, OPTIONS']);
         }
     });
 });

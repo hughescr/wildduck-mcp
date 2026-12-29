@@ -333,8 +333,24 @@ interface MarkdownParts {
     /** Opening tokens of bullet lists in which every direct item is a task item (rendered as tables in the HTML part only). */
     taskTables: WeakSet<MarkdownToken>;
 }
+/** The parser leaves reference links as literal text once their URLs and titles together pass its own budget, which it
+ * keeps in the environment. Mail must not change silently, so this environment gives it room for every link and refuses
+ * the body when the total passes MAX_HTML_BYTES. That is a cap on parser work, counted in characters as written: the
+ * generated HTML and text have their own byte limits. */
+function referenceEnvironment(): Record<string, unknown> {
+    const unlimited = Number.MAX_SAFE_INTEGER;
+    let remaining: number | undefined;
+    return {
+        get referenceBudget() { return remaining; },
+        // The first assignment is the parser's own starting budget; each later one takes off the cost of a link.
+        set referenceBudget(value: number | undefined) {
+            remaining = remaining === undefined ? unlimited : value ?? 0;
+            if (unlimited - remaining > MAX_HTML_BYTES) { tooLarge(); }
+        },
+    };
+}
 function parseMarkdown(markdown: string): MarkdownParts {
-    const tokens = markdownParser.parse(markdown, {});
+    const tokens = markdownParser.parse(markdown, referenceEnvironment());
     const tails = new WeakSet<MarkdownToken>();
     const tasks = new WeakMap<MarkdownToken, boolean>();
     const taskTables = new WeakSet<MarkdownToken>();

@@ -44,4 +44,11 @@ export async function authenticate(runtime: AuthRuntime, request: Request, field
     const client = await runtime.clients.resolve(id); runtime.clients.authenticate(client, method, secret); return client;
 }
 export function metadata(issuer: string) { return { issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, registration_endpoint: `${issuer}/register`, revocation_endpoint: `${issuer}/revoke`, response_types_supported: ['code'], grant_types_supported: ['authorization_code', 'refresh_token'], token_endpoint_auth_methods_supported: ['none', 'client_secret_basic', 'client_secret_post'], revocation_endpoint_auth_methods_supported: ['none', 'client_secret_basic', 'client_secret_post'], code_challenge_methods_supported: ['S256'], scopes_supported: SCOPES, authorization_response_iss_parameter_supported: true, client_id_metadata_document_supported: true }; }
-export function challenge(issuer: string): string { return `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource/mcp"`; }
+/** RFC 6750 allows only these characters inside a quoted challenge value; any other becomes a space, so a value cannot end its quotes or the header. */
+const quoted = (value: string) => `"${value.replace(/[^\x20\x21\x23-\x5B\x5D-\x7E]/g, ' ')}"`;
+/** The Bearer challenge of /mcp. It asks for every supported scope unless told otherwise, which equals scopes_supported.
+ * CloudFront sends a fixed copy of the default one in place of the header (BearerResponseHeaders in infra/bootstrap.yml): change both together. */
+export function challenge(issuer: string, options: { scopes?: readonly string[]; error?: 'invalid_token' | 'insufficient_scope'; description?: string } = {}): string {
+    const { scopes: requested = SCOPES, error, description } = options;
+    return `Bearer ${[['resource_metadata', `${issuer}/.well-known/oauth-protected-resource/mcp`], ['error', error], ['error_description', description], ['scope', requested.join(' ')]].flatMap(([name, value]) => value === undefined ? [] : [`${name}=${quoted(value)}`]).join(', ')}`;
+}

@@ -238,7 +238,8 @@ const pathological: Record<string, string> = {
     'fenced newline flood': '```\n' + '\n'.repeat(LIMIT - 9) + 'x\n```',
     'backtick runs': Array.from({ length: 510 }, (_, index) => '`'.repeat(index + 1) + 'a').join('').slice(0, LIMIT).padEnd(LIMIT, 'x'),
     'reference flood': Array.from({ length: 11000 }, (_, index) => `[${index}]: /a\n`).join('').slice(0, LIMIT).padEnd(LIMIT, 'x'),
-    'reference unclosed title': '[a]: /u "' + fill('x\n').slice(9), 'reference unclosed label': '[' + fill('a\n').slice(1),
+    'long reference used many times': `[a]: /${'u'.repeat(LIMIT / 2)}\n\n`.padEnd(LIMIT, '[a] '), 'long refused reference used many times': `[a]: javascript:${'u'.repeat(LIMIT / 2)}\n\n`.padEnd(LIMIT, '[a] '),
+    'reference unclosed title':'[a]: /u "' + fill('x\n').slice(9), 'reference unclosed label': '[' + fill('a\n').slice(1),
     'long table row': 'a|b\n-|-\n' + fill('a|').slice(8), 'table cell flood': 'a|b\n-|-\n' + fill('x|y\n').slice(8),
     'inline whitespace': 'x' + fill(' ').slice(6) + 'x  \nx',
     ...Object.fromEntries(['<!--', '<?x', '<!A', '<![CDATA[', '<a ', '<a "', '<!-- <a x="'].map(pattern => [`HTML ${pattern}`, 'x ' + fill(pattern).slice(2)])),
@@ -249,6 +250,11 @@ const pathological: Record<string, string> = {
 const depthBound = new Set(['unclosed <b> nesting', 'unclosed <div> nesting', 'unclosed list nesting']);
 
 const RSS_LIMIT_KIB = 300 * 1024;
+/** CPU time the child may spend in renderBody: a busy machine delays the child but hardly adds to
+ * this, while super-linear parsing does. The slowest family takes 0.3 to 0.6 s on an M-series Mac. */
+const CPU_LIMIT_MS = 1500;
+/** Wall-clock backstop for a child that never finishes; not a speed check. */
+const HANG_MS = 30_000;
 
 describe('child memory decision', () => {
     test.each([
@@ -278,12 +284,12 @@ describe('isolated pathological Markdown, 128 KiB', () => {
                 const usage = () => ({ maxRSS: process.resourceUsage().maxRSS, rss: Math.round(process.memoryUsage().rss / 1024) });
                 const ownPeak = () => { try { const match = /^VmHWM:\\s+(\\d+) kB/m.exec(readFileSync('/proc/self/status', 'utf8')); return match ? Number(match[1]) : undefined; } catch { return undefined; } };
                 const input = await Bun.stdin.text();
-                const before = usage(); const start = performance.now();
+                const before = usage(); const start = process.cpuUsage();
                 let status = 'ok'; let internal = false;
                 try { renderBody({markdown:input}, { onDiagnostic: () => { internal = true; } }); } catch(error) { status = error.code ?? 'unexpected'; }
-                const ms = performance.now() - start;
+                const cpu = process.cpuUsage(start);
                 const after = usage();
-                console.log(JSON.stringify({status: internal ? 'render_internal_error' : status, ms, before: before.maxRSS, after: after.maxRSS, rss: after.rss, hwm: ownPeak()}));
+                console.log(JSON.stringify({status: internal ? 'render_internal_error' : status, cpuMs: (cpu.user + cpu.system) / 1000, before: before.maxRSS, after: after.maxRSS, rss: after.rss, hwm: ownPeak()}));
             `;
             // A heap hint is NOT a hard cap: also poll the child RSS and kill on
             // excess, with an independent deadline even while its parser is busy.
@@ -295,7 +301,7 @@ describe('isolated pathological Markdown, 128 KiB', () => {
                     env: { ...process.env, BUN_JSC_forceRAMSize: String(300 * 1024 * 1024) } });
                 let exceeded = false;
                 let timedOut = false;
-                const deadline = setTimeout(() => { timedOut = true; child.kill(); }, 3000);
+                const deadline = setTimeout(() => { timedOut = true; child.kill(); }, HANG_MS);
                 const monitor = setInterval(() => {
                     try {
                         const rss = Number(execFileSync('ps', ['-o', 'rss=', '-p', String(child.pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
@@ -317,13 +323,35 @@ describe('isolated pathological Markdown, 128 KiB', () => {
             const { exceeded, timedOut, status, signal, stdout, stderr } = run;
             // stderr is included only when the child failed, so the failure shows why.
             expect({ exceeded, timedOut, status, signal, stderr: status === 0 ? '' : stderr }).toEqual({ exceeded: false, timedOut: false, status: 0, signal: null, stderr: '' });
-            const result = JSON.parse(stdout) as { status: string; ms: number } & ChildMemory;
+            const result = JSON.parse(stdout) as { status: string; cpuMs: number } & ChildMemory;
             expect(result.status).not.toBe('render_internal_error');
             expect(result.status).toBeOneOf(depthBound.has(name) ? ['invalid_input'] : ['ok', 'too_large']);
-            expect(result.ms).toBeLessThan(1500);
+            expect(result.cpuMs).toBeLessThan(CPU_LIMIT_MS);
             expect(memoryViolations(result, RSS_LIMIT_KIB)).toEqual([]);
-        });
+        }, HANG_MS + 10_000);
     }
+});
+
+describe('reference links are all rendered or the body is refused, never left as literal text', () => {
+    const body = (kind: '' | '!', uses: number, url: string, title = '') => `${`${kind}[label][id] `.repeat(uses)}\n\n[id]: ${url}${title && ` "${title}"`}`;
+    const url = `https://example.com/${'q'.repeat(1000)}`;
+    test('every use becomes a link or an image, past the budget of the parser itself (100,000 characters)', () => {
+        for (const [uses, target] of [[100, url], [1000, `https://example.com/${'q'.repeat(100)}`]] as const) {
+            const { html, text } = renderBody({ markdown: body('', uses, target) });
+            expect(html?.split(`href="${target}"`)).toHaveLength(uses + 1); expect(html).not.toContain('[id]'); expect(text).not.toContain('[id]');
+        }
+        const images = renderBody({ markdown: body('!', 100, url) });
+        expect(images.html?.split(`src="${url}"`)).toHaveLength(101); expect(images.html).not.toContain('[id]');
+    });
+    test('uses whose URLs and titles together exceed the HTML limit are refused as too_large', () => {
+        for (const markdown of [body('', 270, url), body('!', 270, url), body('', 270, '/short', 't'.repeat(1000))]) {
+            let error: unknown; try { renderBody({ markdown }); } catch (caught) { error = caught; }
+            expect(error).toBeInstanceOf(MailError); expect(error).toMatchObject({ code: 'too_large' });
+        }
+    });
+    test('one body does not use up the room of the next', () => {
+        for (let round = 0; round < 5; round += 1) { expect(renderBody({ markdown: body('', 100, url) }).html).not.toContain('[id]'); }
+    });
 });
 
 describe('ordinary content never raises an internal render error', () => {
