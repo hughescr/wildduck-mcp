@@ -190,7 +190,7 @@ If the dispatch mark itself fails, no WildDuck request has been made, so the cal
 
 ## Time budget of one request
 
-The Lambda has 60 seconds (`provider.timeout` in `serverless.yml`). A write divides them as follows. The full commentary is the comment above `PREFLIGHT_RESERVE_MS` in `src/mail/service.ts`.
+The Lambda has 60 seconds (`Timeout` of `ApiLambdaFunction` in `infra/app.yml`). A write divides them as follows. The full commentary is the comment above `PREFLIGHT_RESERVE_MS` in `src/mail/service.ts`.
 
 | Constant | Value | Defined in | What it protects |
 |---|---|---|---|
@@ -246,7 +246,7 @@ All records are items in the one DynamoDB table, in the key namespace `wildduck-
 
 ## Capacity
 
-The table is provisioned at exactly 1 read capacity unit (RCU) and 1 write capacity unit (WCU), with no index and no autoscaling (`serverless.yml`, pinned by `tests/infrastructure.test.ts`). A strongly consistent read of an item up to 4 KB costs 1 RCU. A transactional write costs 2 WCU for each item of up to 1 KB, and more for larger items. The sizes below are estimates: item sizes were not measured, and settled records with proofs may exceed 1 KB, which would double their cost.
+The table is provisioned at exactly 1 read capacity unit (RCU) and 1 write capacity unit (WCU), with no index and no autoscaling (`infra/app.yml`, pinned by `tests/infrastructure.test.ts`). A strongly consistent read of an item up to 4 KB costs 1 RCU. A transactional write costs 2 WCU for each item of up to 1 KB, and more for larger items. The sizes below are estimates: item sizes were not measured, and settled records with proofs may exceed 1 KB, which would double their cost.
 
 | Request | DynamoDB calls | Write units (estimate) |
 |---|---|---|
@@ -419,7 +419,7 @@ Exit status: 0 success; 1 a failure or unreadable items; 2 a usage error.
 | The stored format | `operationSchema`, `guardSchema`, `itemSchema`, `STORED_OPERATION_ID` in `src/mail/dynamo-store.ts` | `tests/mail-dynamo.test.ts` |
 | The admin script (`show`, `cleanup`) | `scripts/mail-ledger.ts` (the AWS calls), `scripts/mail-ledger-core.ts` (decisions and output) | `tests/mail-ledger.test.ts` |
 | The CI jobs | `.github/workflows/ci.yml` | none |
-| How many Lambda versions are kept (5) | `keep_versions` in `scripts/deploy.sh` | `tests/deploy-prune.test.ts` |
-| Table capacity and the TTL attribute | `CredentialTable` in `serverless.yml` | `tests/infrastructure.test.ts` |
+| What a deployment may change | `gate` in `scripts/cfn-gate.ts` | `tests/cfn-gate.test.ts`, `tests/cfn-deploy.test.ts` |
+| Table capacity and the TTL attribute | `CredentialTable` in `infra/app.yml` | `tests/infrastructure.test.ts` |
 
 The DynamoDB Local test of the store (`DYNAMO_LOCAL_MAIL_TEST=1 bun test tests/mail-dynamo.test.ts`, which talks to `http://127.0.0.1:18765`) is not part of `bun run validate`. In CI the `dynamodb-local` job in `.github/workflows/ci.yml` runs it on every push and pull request against a pinned `amazon/dynamodb-local` service container, and the `deploy` job needs that job, so a store regression cannot deploy. To run it locally, start DynamoDB Local on host port 18765 first.

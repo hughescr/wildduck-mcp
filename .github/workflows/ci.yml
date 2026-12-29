@@ -13,6 +13,9 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      template-sha256: ${{ steps.digests.outputs.template }}
+      zip-sha256: ${{ steps.digests.outputs.zip }}
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
@@ -23,6 +26,28 @@ jobs:
           node-version: '26'
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run validate
+      # Pull requests from forks have no repository variables. A missing one gets a placeholder,
+      # which is enough to lint the template and which the deployment refuses.
+      - name: Render the CloudFormation template
+        run: bun run package
+        env:
+          AWS_DEPLOYMENT_BUCKET_NAME: ${{ vars.AWS_DEPLOYMENT_BUCKET_NAME }}
+          AWS_EXECUTION_ROLE_ARN: ${{ vars.AWS_EXECUTION_ROLE_ARN }}
+          AUTH_KEYRING_PARAMETER: ${{ vars.AUTH_KEYRING_PARAMETER }}
+          WILDDUCK_DOT_AS_PLUS: ${{ vars.WILDDUCK_DOT_AS_PLUS || 'false' }}
+          WILDDUCK_STRIP_REPLY_SUFFIX: ${{ vars.WILDDUCK_STRIP_REPLY_SUFFIX || 'true' }}
+      # The deploy job accepts only files with these digests.
+      - name: Record the digests of the template and the zip
+        id: digests
+        run: |
+          echo "template=$(sha256sum dist/template.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "zip=$(sha256sum dist/function.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # W6001: the PublicBaseUrl output repeats an imported value on purpose; the live verification reads it.
+      - name: Lint the CloudFormation template
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cfn-lint"
+          "$RUNNER_TEMP/cfn-lint/bin/pip" install --quiet --disable-pip-version-check cfn-lint
+          "$RUNNER_TEMP/cfn-lint/bin/cfn-lint" --regions us-west-2 --ignore-checks W6001 -- dist/template.json
       - uses: actions/upload-artifact@v7
         with:
           name: lambda
@@ -76,19 +101,17 @@ jobs:
           BUCKET: ${{ vars.AWS_DEPLOYMENT_BUCKET_NAME }}
           EXECUTION_ROLE: ${{ vars.AWS_EXECUTION_ROLE_ARN }}
           AUTH_KEYRING_PARAMETER: ${{ vars.AUTH_KEYRING_PARAMETER }}
-          ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
         run: |
           test -n "$ROLE"
           test -n "$BUCKET"
           test -n "$EXECUTION_ROLE"
-          test -n "$ACCESS_KEY"
           test "$AUTH_KEYRING_PARAMETER" = /wildduck-mcp/prod/auth-keyring
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
     needs: [verify, dynamodb-local, deployment-status]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     concurrency:
       group: production-deployment
       cancel-in-progress: false
@@ -103,7 +126,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - run: bun install --frozen-lockfile --ignore-scripts
+      # No `bun install`: no npm package runs in the job that holds AWS credentials.
       - uses: actions/download-artifact@v8
         with:
           name: lambda
@@ -114,14 +137,13 @@ jobs:
           aws-region: us-west-2
           role-session-name: deploy-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Deploy verified artifact
-        run: bun run deploy
+        run: >-
+          bun --no-install scripts/cfn-deploy.ts
+          --template dist/template.json --template-sha256 "$TEMPLATE_SHA256"
+          --zip dist/function.zip --zip-sha256 "$ZIP_SHA256"
         env:
-          AWS_DEPLOYMENT_BUCKET_NAME: ${{ vars.AWS_DEPLOYMENT_BUCKET_NAME }}
-          AWS_EXECUTION_ROLE_ARN: ${{ vars.AWS_EXECUTION_ROLE_ARN }}
-          AUTH_KEYRING_PARAMETER: ${{ vars.AUTH_KEYRING_PARAMETER }}
-          SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
-          WILDDUCK_DOT_AS_PLUS: ${{ vars.WILDDUCK_DOT_AS_PLUS || 'false' }}
-          WILDDUCK_STRIP_REPLY_SUFFIX: ${{ vars.WILDDUCK_STRIP_REPLY_SUFFIX || 'true' }}
+          TEMPLATE_SHA256: ${{ needs.verify.outputs.template-sha256 }}
+          ZIP_SHA256: ${{ needs.verify.outputs.zip-sha256 }}
       - name: Verify live OAuth readiness
         run: node scripts/verify-deployment.mjs
         env:

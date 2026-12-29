@@ -115,7 +115,7 @@ The nginx site in front of the WildDuck API needs `client_max_body_size 32m;` (a
 
 Main and develop pushes and their pull requests validate and build, and a separate `dynamodb-local` job runs the store's lifecycle test against a pinned DynamoDB Local container (`DYNAMO_LOCAL_MAIL_TEST=1 bun test tests/mail-dynamo.test.ts`, which is not part of `bun run validate`); deployment needs both. The main-only deployment job uses short-lived GitHub OIDC credentials and deploys the exact verified artifact. Bootstrap IAM is administered separately; CI cannot edit IAM. Trust pins the immutable owner/repository IDs and main branch. No long-lived AWS access key is stored in GitHub.
 
-An administrator can create/update the bootstrap stack using `infra/bootstrap.yml` and `CAPABILITY_NAMED_IAM` in the intended region. It expects the existing `GitHubOIDCProvider-Arn` and `CertificateAccepterLambda-Arn` exports. Inspect its outputs and configure repository variables `AWS_DEPLOY_ROLE_ARN`, `AWS_DEPLOYMENT_BUCKET_NAME`, and `AWS_EXECUTION_ROLE_ARN`. Provision the SecureString separately, then set `AUTH_KEYRING_PARAMETER=/wildduck-mcp/prod/auth-keyring` and update bootstrap with the existing Function URL origin as its `FunctionUrlOrigin` parameter. Set `SERVERLESS_ACCESS_KEY` as a repository secret through the normal secret UI/stdin, and `DEPLOY_ENABLED=true` last.
+An administrator can create/update the bootstrap stack using `infra/bootstrap.yml` and `CAPABILITY_NAMED_IAM` in the intended region. It expects the existing `GitHubOIDCProvider-Arn` and `CertificateAccepterLambda-Arn` exports. Inspect its outputs and configure repository variables `AWS_DEPLOY_ROLE_ARN`, `AWS_DEPLOYMENT_BUCKET_NAME`, and `AWS_EXECUTION_ROLE_ARN`. Provision the SecureString separately, then set `AUTH_KEYRING_PARAMETER=/wildduck-mcp/prod/auth-keyring` and update bootstrap with the existing Function URL origin as its `FunctionUrlOrigin` parameter. Set `DEPLOY_ENABLED=true` last.
 
 The bootstrap creates a stable CloudFront distribution, two challenge-header policies and A/AAAA records for the approved `wildduck-mcp.rungie.com` hostname in the existing hosted zone. It mirrors the `webservices` certificate/DNS conventions: `Custom::DNSCertificate` invokes the existing shared provider in the stack region to provision an ACM certificate in `us-east-1`, and Route 53 aliases point to the distribution. No `www` alias is needed. It also mirrors `apartment-manager` production retention and the existing HTTP/2+HTTP/3, IPv6 and PriceClass_100 configuration. Unlike their static sites, all OAuth paths disable caching and forward authorization, Origin, cookies and query strings. The native bootstrap stays self-contained so administrators can deploy it directly without an include macro or template-composition service.
 
@@ -132,11 +132,79 @@ aws cloudformation deploy --region us-west-2 \
 
 Before bootstrap mutation, verify the exact DNS name and existing CloudFront alias ownership. Wait for certificate validation, distribution deployment and DNS readiness; then deploy and verify the application’s canonical origin. Preserve the Function URL origin parameter on later bootstrap updates (or use `UsePreviousValue` with the update-stack API), and update it explicitly if Lambda’s Function URL is ever recreated. The existing certificate validation CNAMEs must remain for ACM renewal.
 
-Local `bun run package` keeps the canonical-origin import unresolved and uses explicit infrastructure placeholders without real keys or AWS access. `bun run deploy` refuses missing settings and unexpected parameter names. For an authorized deployment, validate first and inject the same settings using normal credential tooling. Never deploy placeholders directly with raw Serverless commands.
+### How a deployment works
+
+The application stack `wildduck-mcp-prod` is plain CloudFormation. `infra/app.yml` defines it, `scripts/cfn-template.ts` renders it with the deployment settings (`bun run package` writes `dist/template.json` without AWS access, with placeholders for missing settings), and `scripts/cfn-deploy.ts` updates the existing stack. The CI `verify` job renders the template, checks it with `cfn-lint` and records the sha256 of the template and of the zip; the `deploy` job deploys only files with those digests and installs no npm package.
+
+The deployment creates one change set, reads all of it, and executes exactly that change set only if every change in it is allowed:
+
+- the function `ApiLambdaFunction` or its log group is modified in place;
+- the Function URL or one of its two permissions is listed only because CloudFormation re-evaluates the function's ARN, which such a change of the function leaves alone;
+- a published function version leaves the stack and is retained in AWS.
+
+Everything else is refused, above all any change to the credentials table, an edit of the Function URL or a permission, any other replacement, and any new resource. Make such a change by hand, after thinking about the users' credentials and the CloudFront origin. The script also refuses a wrong AWS account, stack status or stack tag, waits for its own update, fails if CloudFormation rolls it back, and fails if the Function URL changed. A deployment that would change nothing succeeds. Exit code 124 means that the outcome is unknown and the update may still be running: check the stack before anything else.
+
+The zip is stored as `serverless/wildduck-mcp/prod/sha256/<sha256>.zip` in the artifact bucket, with the release version and the commit in its S3 metadata. The same source builds the same zip. Lambda runs the unpublished code; no function version is published.
+
+To deploy by hand, export administrator AWS credentials (the script runs the real `aws` command, so a shell alias or function that supplies credentials has no effect) and the five settings that CI uses (`AWS_DEPLOYMENT_BUCKET_NAME`, `AWS_EXECUTION_ROLE_ARN`, `AUTH_KEYRING_PARAMETER`, `WILDDUCK_DOT_AS_PLUS`, `WILDDUCK_STRIP_REPLY_SUFFIX`), with no CI deployment running:
+
+```sh
+bun run validate
+bun run deploy:plan   # prints the verdict, deletes the change set, uploads nothing
+bun run deploy
+```
+
+### Taking over the stack from the Serverless Framework
+
+While the stack has the output `ServerlessDeploymentBucketName`, every deployment that would change a resource is refused. An administrator takes the stack over once, with the same credentials and settings as above. The takeover changes no resource: it replaces the Description and drops that output and the export of `ApiLambdaFunctionUrl`, which no stack imports (CloudFormation refuses to drop an export that is in use).
+
+```sh
+aws cloudformation get-template --region us-west-2 --stack-name wildduck-mcp-prod \
+  --template-stage Original --query TemplateBody --output json > "$TMPDIR/live.json"
+bun run takeover:check "$TMPDIR/live.json"   # must report no unexpected difference
+bun run takeover:plan "$TMPDIR/live.json"    # must report 0 resource changes
+bun run takeover "$TMPDIR/live.json"
+```
+
+Before the next deployment, copy the running zip to its content-addressed key, so that a rollback can reach it (`VERSION` is the running release):
+
+```sh
+KEY=$(jq -r '.Resources.ApiLambdaFunction.Properties.Code.S3Key' "$TMPDIR/live.json")
+SHA256=$(jq -r '.Resources[] | select(.Type == "AWS::Lambda::Version").Properties.CodeSha256' "$TMPDIR/live.json" | base64 -d | xxd -p -c 64)
+aws s3 cp --region us-west-2 "s3://$AWS_DEPLOYMENT_BUCKET_NAME/$KEY" \
+  "s3://$AWS_DEPLOYMENT_BUCKET_NAME/serverless/wildduck-mcp/prod/sha256/$SHA256.zip" \
+  --metadata-directive REPLACE --metadata "version=$VERSION"
+```
+
+That deployment also drops the stack's published version and the output `ApiLambdaFunctionQualifiedArn`; the version itself stays in AWS.
+
+### Verification
 
 Live deployment verification checks the package version, ready key loading, actual standard 401 challenge headers (Bearer with the scope list, and Basic), CORS exposure and the discovery issuer/resource. An in-memory confidential registration must successfully authenticate a fabricated-token revocation with Basic credentials while missing/wrong credentials fail, verifying that CloudFront forwards Authorization. It also registers a stateless synthetic native client and cancels the login page using its encrypted cookie and CSRF token, testing the gateway’s query/form/cookie/redirect behavior without account credentials or a database write. It does not log in a real account. Real-account connection/reconnection and Claude, ChatGPT, Codex, Dot and Duet interoperability remain acceptance checks to perform after reviewed provisioning/deployment. A valid OAuth grant does not override a host's action-approval policies.
 
-Published Lambda versions and the previous artifact permit operator rollback. `scripts/deploy.sh` deletes published versions older than the newest 5 after a successful deploy (never one an alias uses), so a rollback further back than that means redeploying a stored artifact from the versioned artifact bucket. Restore the previous reviewed release/configuration and verify health/version, discovery and readiness; do not use `serverless remove` as rollback. Release 1.0.0 writes `reservedAt` and `expiresAt` into mail operation records and guards. 0.10.0 is the oldest release that can read them: roll back no further than 0.10.0, because older versions reject records that carry those fields. Records written by 0.6.x to 0.9.x replay unchanged under 0.10.0 and later. After deploying 1.0.0 run the one-time clean-up of the leftovers of older releases, `bun scripts/mail-ledger.ts cleanup` (a dry run; `--apply` writes), described in [docs/mail-write-lifecycle.md](docs/mail-write-lifecycle.md). The same script's `show <accountId> <mailboxId> <uid>` prints the lock on a message and its owning record; run it with your own AWS credentials. Retain encryption keys required by surviving records and clients. The retained table and versioned artifact bucket outlive stack deletion. The CloudFront distribution, its dependent header policies and certificate are retained; eventual removal is a separate ordered administrative cleanup. Preserve ACM validation records for renewal. The temporary S3 bucket (downloads and staged uploads) uses AES256 encryption, public-access blocking, HTTPS-only access and eventual lifecycle cleanup. No API Gateway, edge function, WAF, extra log group, new KMS key, index or autoscaling resource is added. The Function URL remains the CloudFront origin; connect clients using the canonical hostname. A previous release rollback must restore its matching origin configuration as well as its artifact. The previous version ignores the `uploads/` prefix and the upload records and cannot replay stored requests that use `uploadId` or `source` attachments; leave the bootstrap additions in place, since they are harmless to it.
+### Rollback
+
+A rollback deploys an earlier zip from the artifact bucket through the same change set and the same checks. List the stored zips, oldest first, and read the release version and commit of a candidate:
+
+```sh
+aws s3api list-objects-v2 --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" \
+  --prefix serverless/wildduck-mcp/prod/sha256/ --query 'sort_by(Contents, &LastModified)[].[LastModified, Key]' --output text
+aws s3api head-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" \
+  --key "serverless/wildduck-mcp/prod/sha256/$SHA256.zip" --query Metadata
+```
+
+Then, with the credentials and settings of a deployment by hand:
+
+```sh
+bun run deploy:plan --artifact "$SHA256"
+bun run deploy --artifact "$SHA256"
+```
+
+The script downloads the zip and refuses it if its bytes do not have that sha256. The rest of the template comes from the checkout and the exported settings. If a setting changed since that release, export its earlier value. If `infra/app.yml` changed, check out the earlier release first, provided that it contains `scripts/cfn-deploy.ts`. Afterwards verify health/version, discovery and readiness. The next push to `main` deploys `main` again. Stored zips do not expire: the bucket's lifecycle rule removes only an overwritten or deleted copy, 30 days later. Never delete the stack as a rollback.
+
+Release 1.0.0 writes `reservedAt` and `expiresAt` into mail operation records and guards. 0.10.0 is the oldest release that can read them: roll back no further than 0.10.0, because older versions reject records that carry those fields. Records written by 0.6.x to 0.9.x replay unchanged under 0.10.0 and later. After deploying 1.0.0 run the one-time clean-up of the leftovers of older releases, `bun scripts/mail-ledger.ts cleanup` (a dry run; `--apply` writes), described in [docs/mail-write-lifecycle.md](docs/mail-write-lifecycle.md). The same script's `show <accountId> <mailboxId> <uid>` prints the lock on a message and its owning record; run it with your own AWS credentials. Retain encryption keys required by surviving records and clients. The retained table and versioned artifact bucket outlive stack deletion. The CloudFront distribution, its dependent header policies and certificate are retained; eventual removal is a separate ordered administrative cleanup. Preserve ACM validation records for renewal. The temporary S3 bucket (downloads and staged uploads) uses AES256 encryption, public-access blocking, HTTPS-only access and eventual lifecycle cleanup. No API Gateway, edge function, WAF, extra log group, new KMS key, index or autoscaling resource is added. The Function URL remains the CloudFront origin; connect clients using the canonical hostname. A previous release rollback must restore its matching origin configuration as well as its artifact. The previous version ignores the `uploads/` prefix and the upload records and cannot replay stored requests that use `uploadId` or `source` attachments; leave the bootstrap additions in place, since they are harmless to it.
+
+### CloudFront behaviour and cost
 
 CloudFront uses AWS’s managed `CachingDisabled` and `AllViewerExceptHostHeader` policies. All seven supported methods pass through; HTTPS is required at both hops. Configurable CloudFront error-cache TTLs are zero, with no error-body/status rewriting. HTTP 401 is not a configurable custom-error status. The two response-header policies add Bearer discovery by default and Basic challenges on exact `/token` and `/revoke` paths. They preserve any original standard challenge (`Override: false`) and do not overwrite CSP, referrer policy, cookies or CORS. Static challenges also appear on successful responses. Because the Function URL remaps the application's own `WWW-Authenticate`, the client always sees the fixed copy: it holds the scope list of `src/auth/http.ts` (a test compares them) and never an `error`. The exact challenge, with `error="invalid_token"` when a token was sent, is in the 401 body under `_meta["mcp/www_authenticate"]`, and missing permissions are reported in tool results, not by header. When the scope list changes, update the bootstrap stack before the application: the live verification after a deployment fails while the edge header lacks the scopes.
 
